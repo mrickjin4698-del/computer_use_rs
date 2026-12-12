@@ -35,7 +35,8 @@ private final class OneShotGate: @unchecked Sendable {
     }
 }
 
-@main
+await AliceComputerNative.main()
+
 struct AliceComputerNative {
     private static let screenCaptureSettingsGate = OneShotGate()
 
@@ -58,6 +59,16 @@ struct AliceComputerNative {
         case "capture":
             let request = try parseCapture(arguments: Array(arguments.dropFirst()))
             try await capture(request: request)
+        case "--open-documents":
+            // A one-shot child with private stdin. Never expose this operation
+            // on the persistent capture socket or take file paths in argv.
+            guard arguments.count == 1, let data = readRequestLine(fd: STDIN_FILENO),
+                  let request = try? JSONDecoder().decode(OpenDocuments.self, from: data) else {
+                emit(["status": "denied"])
+                return
+            }
+            let result = await request.deliver()
+            emit(["status": result.rawValue])
         case "--stdio":
             try await serveStdio()
         case "--socket":
@@ -141,25 +152,8 @@ struct AliceComputerNative {
                     "accessibility": AXIsProcessTrusted(),
                     "backend": "swift_screen_capture_kit",
                 ])
-            case "capture_display":
-                guard let number = request["display_id"] as? NSNumber else {
-                    writeLine(["ok": false, "error": "capture_display requires display_id"])
-                    continue
-                }
-                do {
-                    let captured = try await captureRaw(displayID: CGDirectDisplayID(number.uint32Value))
-                    writeLine([
-                        "ok": true,
-                        "width": captured.width,
-                        "height": captured.height,
-                        "stride": captured.stride,
-                        "data_bytes": captured.bytes.count,
-                        "backend": "swift_screen_capture_kit",
-                    ])
-                    FileHandle.standardOutput.write(Data(captured.bytes))
-                } catch {
-                    writeLine(["ok": false, "error": String(describing: error)])
-                }
+            case "capture_display", "capture_window":
+                await serveCapture(fd: STDOUT_FILENO, method: method, data: data)
             default:
                 writeLine(["ok": false, "error": "unknown helper method: \(method)"])
             }
@@ -220,24 +214,59 @@ struct AliceComputerNative {
                 writeLine(fd: client, ["ok": true])
                 return
             }
-            guard method == "capture_display",
-                  let number = request["display_id"] as? NSNumber else {
-                writeLine(fd: client, ["ok": false, "error": "unknown helper method or missing display_id"])
-                continue
+            await serveCapture(fd: client, method: method, data: data)
+        }
+    }
+
+    private struct DisplayRequest: Decodable {
+        let display_id: CGDirectDisplayID
+    }
+
+    private struct WindowRequest: Decodable {
+        let window_id: CGWindowID
+        let process_id: pid_t
+        let x, y, width, height: CGFloat
+    }
+
+    private static func serveCapture(fd: Int32, method: String, data: Data) async {
+        do {
+            let image: CGImage
+            var header: [String: Any] = ["ok": true, "backend": "swift_screen_capture_kit"]
+            switch method {
+            case "capture_display":
+                let request = try JSONDecoder().decode(DisplayRequest.self, from: data)
+                image = try await captureImage(displayID: request.display_id)
+            case "capture_window":
+                guard let request = try? JSONDecoder().decode(WindowRequest.self, from: data),
+                      request.window_id != kCGNullWindowID, request.process_id > 0 else {
+                    throw HelperError.usage("invalid window capture request")
+                }
+                image = try await captureWindow(request)
+                header["window_id"] = request.window_id
+                header["process_id"] = request.process_id
+            default:
+                throw HelperError.usage("unknown helper method")
             }
-            do {
-                let captured = try await captureRaw(displayID: CGDirectDisplayID(number.uint32Value))
-                writeLine(fd: client, [
-                    "ok": true,
-                    "width": captured.width,
-                    "height": captured.height,
-                    "stride": captured.stride,
-                    "data_bytes": captured.bytes.count,
-                    "backend": "swift_screen_capture_kit",
-                ])
-                writeData(fd: client, data: Data(captured.bytes))
-            } catch {
-                writeLine(fd: client, ["ok": false, "error": String(describing: error)])
+            let captured = try captureRaw(image: image)
+            header["width"] = captured.width
+            header["height"] = captured.height
+            header["stride"] = captured.stride
+            header["data_bytes"] = captured.bytes.count
+            writeLine(fd: fd, header)
+            writeData(fd: fd, data: captured.bytes)
+        } catch {
+            // System errors can contain private window titles or app names.
+            if method == "capture_window" {
+                let code: String
+                switch error {
+                case HelperError.permission: code = "permission_denied"
+                case HelperError.capture: code = "target_unavailable"
+                case HelperError.usage: code = "invalid_request"
+                default: code = "capture_failed"
+                }
+                writeLine(fd: fd, ["ok": false, "error": code])
+            } else {
+                writeLine(fd: fd, ["ok": false, "error": String(describing: error)])
             }
         }
     }
@@ -310,15 +339,13 @@ struct AliceComputerNative {
     }
 
     private struct RawCapture {
-        let bytes: [UInt8]
+        let bytes: Data
         let width: Int
         let height: Int
         let stride: Int
     }
 
-    @available(macOS 14.0, *)
-    private static func captureRaw(displayID: CGDirectDisplayID) async throws -> RawCapture {
-        let image = try await captureImage(displayID: displayID)
+    private static func captureRaw(image: CGImage) throws -> RawCapture {
         guard let provider = image.dataProvider,
               let data = provider.data else {
             throw HelperError.image("ScreenCaptureKit returned no pixel data")
@@ -331,20 +358,66 @@ struct AliceComputerNative {
         guard let pointer = CFDataGetBytePtr(data), length >= 0 else {
             throw HelperError.image("ScreenCaptureKit returned an unreadable pixel buffer")
         }
-        let sourceBytes = Array(UnsafeBufferPointer(start: pointer, count: length))
-        guard width > 0, height > 0, sourceStride >= width * 4,
-              sourceBytes.count >= sourceStride * height else {
+        guard width > 0, height > 0, image.bitsPerPixel == 32, sourceStride >= width * 4,
+              length >= sourceStride * height else {
             throw HelperError.image("ScreenCaptureKit returned invalid BGRA dimensions")
         }
 
-        var bytes = Array(repeating: UInt8(0), count: width * height * 4)
-        for row in 0..<height {
-            let sourceStart = row * sourceStride
-            let destinationStart = row * width * 4
-            bytes[destinationStart..<(destinationStart + width * 4)] =
-                sourceBytes[sourceStart..<(sourceStart + width * 4)]
+        var bytes = Data(count: width * height * 4)
+        withExtendedLifetime(data) {
+            bytes.withUnsafeMutableBytes { buffer in
+                for row in 0..<height {
+                    let start = row * width * 4
+                    buffer.baseAddress!.advanced(by: start).copyMemory(
+                        from: pointer.advanced(by: row * sourceStride), byteCount: width * 4
+                    )
+                }
+            }
         }
         return RawCapture(bytes: bytes, width: width, height: height, stride: width * 4)
+    }
+
+    @MainActor
+    private static func captureWindow(_ request: WindowRequest) async throws -> CGImage {
+        // Background observations must not open Settings or prompt for focus.
+        guard CGPreflightScreenCaptureAccess() else {
+            throw HelperError.permission("Screen Recording permission is required")
+        }
+        // A command-line helper has no AppKit display connection at launch.
+        // Establish it before SCContentFilter looks up the window's display.
+        guard !activeDisplayIDs().isEmpty else {
+            throw HelperError.capture("no active display")
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let bounds = CGRect(x: request.x, y: request.y, width: request.width, height: request.height)
+        guard let window = content.windows.first(where: { $0.windowID == request.window_id }),
+              window.owningApplication?.processID == request.process_id, window.windowLayer == 0,
+              window.isOnScreen, window.frame == bounds else {
+            throw HelperError.capture("window is unavailable or changed")
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(filter.pointPixelScale)
+        let width = (bounds.width * scale).rounded()
+        let height = (bounds.height * scale).rounded()
+        guard width > 0, height > 0, width * height * 4 <= 128 * 1024 * 1024 else {
+            throw HelperError.image("invalid window capture dimensions")
+        }
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int(width)
+        configuration.height = Int(height)
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        // Raw BGRA sent to Rust carries no display ICC profile.
+        configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        guard image.width == configuration.width, image.height == configuration.height else {
+            throw HelperError.image("window capture dimensions changed")
+        }
+        return image
     }
 
     @available(macOS 14.0, *)

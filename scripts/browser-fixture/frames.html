@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frame parent</title>
+<style>
+  .host { display:inline-block; position:relative; margin-left:71px; }
+  iframe { border:13px solid navy; width:560px; height:200px; }
+  .blocked::after { position:absolute; inset:0; background:grey; content:""; }
+</style>
+<p id="status">Loading frames</p>
+<button id="outer">Apply child</button>
+<div class="host"><iframe title="Embedded settings"></iframe></div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const origin = params.get("origin");
+  if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin)) throw Error("Unexpected fixture origin");
+  const notice = document.getElementById("status");
+  const frame = document.querySelector("iframe");
+  if (params.has("blocked")) frame.parentElement.classList.add("blocked");
+  if (params.has("opaque")) frame.sandbox = "";
+  document.getElementById("outer").onclick = () => notice.textContent = "Wrong target";
+  frame.onload = () => {
+    notice.textContent = "Child loaded";
+    if (params.has("reload")) {
+      frame.onload = () => fetch("/done");
+      fetch("/wait").then(r => { if (r.ok) frame.src = frame.src; });
+    }
+  };
+  frame.src = origin + (params.has("redirect") ? "/child-redirect" : "/child") + "?omit=frame-canary";
+</script>

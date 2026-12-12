@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser test</title>
+<style>
+  body { font: 16px sans-serif; }
+  input { display: block; margin: 6px; padding: 5px; }
+</style>
+<body>
+  <h1>Keyboard ready</h1>
+  <input id="editor" aria-label="Editor" value="initial" autocomplete="off">
+  <input id="next" aria-label="Next field" autocomplete="off">
+  <input id="onDown" aria-label="Move on down" autocomplete="off">
+  <input id="onUp" aria-label="Move on up" autocomplete="off">
+  <input id="move" aria-label="Move without cancel" autocomplete="off">
+  <input id="guard" aria-label="Other field" autocomplete="off">
+  <input id="cancel" aria-label="Cancel key" autocomplete="off">
+  <p id="canceled"></p>
+  <p id="typing">Waiting for input</p>
+  <p id="command"></p>
+  <p id="focus"></p>
+  <p id="redirect"></p>
+  <p id="safety">Other field untouched</p>
+  <script>
+    const byId = id => document.getElementById(id);
+    const editor = byId("editor");
+    const guard = byId("guard");
+    const sample = "aZ7 !?";
+    byId("cancel").onkeydown = e => e.preventDefault();
+    byId("cancel").onkeyup = e => {
+      if (e.isTrusted && e.key === "x" && !e.target.value)
+        byId("canceled").textContent = "Default prevented";
+    };
+    const events = { keydown: "", keyup: "", inputs: 0, trusted: true };
+    for (const kind of ["keydown", "input", "keyup"]) {
+      editor.addEventListener(kind, event => {
+        events.trusted &&= event.isTrusted;
+        if (kind === "input") events.inputs++;
+        else if (event.key.length === 1) events[kind] += event.key;
+        if (!events.trusted) {
+          byId("typing").textContent = "Untrusted event";
+        } else if (editor.value === sample && events.inputs === sample.length &&
+                   events.keydown === sample && events.keyup === sample) {
+          byId("typing").textContent = "Trusted replacement verified";
+        }
+        if (kind !== "keyup" || !events.trusted) return;
+        if (event.key === "ArrowLeft" && editor.selectionStart === sample.length - 1 &&
+            editor.selectionEnd === editor.selectionStart) {
+          byId("command").textContent = "Caret moved left";
+        }
+        if (event.key === "Backspace" && editor.value === "aZ7 ?") {
+          byId("command").textContent = "Backspace edited text";
+        }
+        if (event.key === "Enter") byId("command").textContent = "Enter released";
+      });
+    }
+    let tabDirection = "";
+    document.addEventListener("keydown", event => {
+      tabDirection = event.isTrusted && event.key === "Tab" ? (event.shiftKey ? "back" : "forward") : "";
+    });
+    document.addEventListener("focusin", event => {
+      byId("focus").textContent = tabDirection === "forward" && event.target === byId("next")
+        ? "Tab moved forward"
+        : tabDirection === "back" && event.target === editor ? "Tab moved back" : "";
+    });
+    for (const kind of ["keydown", "input"]) {
+      guard.addEventListener(kind, () => byId("safety").textContent = "Unexpected redirected input");
+    }
+    // Cancelling the first keydown makes its default text insertion independent
+    // of Chromium's choice of target when the focus changes inside the handler.
+    byId("onDown").addEventListener("keydown", event => {
+      event.preventDefault();
+      if (event.isTrusted && event.key === "a") {
+        guard.focus();
+        if (document.activeElement === guard) byId("redirect").textContent = "Moved during keydown";
+      }
+    });
+    byId("onUp").addEventListener("keyup", event => {
+      if (event.isTrusted && event.key === "a" && event.target.value === "a") {
+        guard.focus();
+        if (document.activeElement === guard) byId("redirect").textContent = "Moved during keyup";
+      }
+    });
+    byId("move").addEventListener("keydown", event => {
+      if (event.isTrusted && event.key === "a") {
+        guard.focus();
+        byId("redirect").textContent = "Moved without cancel";
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Page drag</title>
+<style>
+  div { display: inline-block; width: 180px; padding: 24px; margin: 32px; }
+</style>
+<p id="report">Drag ready</p>
+<div id="card" draggable="true">Task card</div>
+<div id="lane" ondragover="accept(event)" ondrop="receive(event)">Done lane</div>
+<script>
+  const report = document.querySelector("#report");
+  let stayedHidden = document.hidden;
+  document.addEventListener("visibilitychange", () => { stayedHidden = false; });
+  const text = "任务 42";
+  let started = 0, accepted = false, received = 0;
+  document.querySelector("#card").ondragstart = event => {
+    if (!event.isTrusted) return;
+    event.dataTransfer.setData("text/plain", text);
+    event.dataTransfer.effectAllowed = "move";
+    started++;
+  };
+  function accept(event) {
+    if (!event.isTrusted || !event.dataTransfer.types.includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    accepted = true;
+  }
+  function receive(event) {
+    event.preventDefault();
+    if (stayedHidden && document.hidden && event.isTrusted && started === 1 && accepted && ++received === 1 &&
+        event.dataTransfer.getData("text/plain") === text && !event.dataTransfer.files.length)
+      report.textContent = "Trusted HTML drop";
+    else report.textContent = "Invalid drop";
+  }
+</script>

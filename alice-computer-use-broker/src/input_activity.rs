@@ -1,15 +1,15 @@
 //! Host-owned low-level input attribution.
 //!
-//! The hook callback intentionally does not take a broker lock, allocate, log,
-//! or call into UI/runtime code.  It only classifies the event and increments
-//! bounded monotonic counters.  The broker samples those counters when it
-//! admits and completes a short-lived interaction lease.
+//! The hook callback does not take a broker lock, allocate, log, or send
+//! messages to a target. It retains counters and a candidate destination PID
+//! for the current hardware input run, never keys, coordinates or a history.
+
+#[cfg(any(test, windows))]
+mod win_route;
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
-#[cfg(windows)]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const ALICE_COMPUTER_INPUT_MARKER: usize =
@@ -48,14 +48,41 @@ pub struct InputActivitySnapshot {
     pub other_injected_keyboard_sequence: u64,
     pub unknown_sequence: u64,
     pub monitor_available: bool,
+    hardware_pid: u32,
+    hardware_pid_since: u64,
+    #[cfg(windows)]
+    foreground_epoch: u64,
+}
+
+impl InputActivitySnapshot {
+    #[cfg(windows)]
+    pub(super) fn foreground_changed_since(&self, baseline: &Self) -> bool {
+        self.foreground_epoch != baseline.foreground_epoch
+    }
+
+    /// The last event alone cannot prove isolation: an earlier click may
+    /// have reached the target before the user returned to the foreground.
+    pub(super) fn hardware_only_to(&self, baseline: &Self, pid: u32) -> bool {
+        #[cfg(windows)]
+        if self.foreground_epoch == 0 || self.foreground_changed_since(baseline) {
+            return false;
+        }
+        pid != 0
+            && self.hardware_pid == pid
+            && self.hardware_pid_since <= baseline.hardware_sequence
+            && self.hardware_sequence > baseline.hardware_sequence
+            && self.other_injected_sequence == baseline.other_injected_sequence
+    }
 }
 
 struct InputActivityMonitorInner {
     expected_marker: usize,
     available: AtomicBool,
     running: AtomicBool,
-    total_sequence: AtomicU64,
+    event_version: AtomicU64,
     hardware_sequence: AtomicU64,
+    hardware_pid: AtomicU32,
+    hardware_pid_since: AtomicU64,
     hardware_mouse_move_sequence: AtomicU64,
     hardware_mouse_button_sequence: AtomicU64,
     hardware_mouse_wheel_sequence: AtomicU64,
@@ -69,6 +96,10 @@ struct InputActivityMonitorInner {
     unknown_sequence: AtomicU64,
     #[cfg(windows)]
     thread_id: AtomicU32,
+    // Zero means the optional foreground observer could not be installed.
+    // Ordinary takeover protection still works but sharing is unavailable.
+    #[cfg(windows)]
+    foreground_epoch: AtomicU64,
     #[cfg(target_os = "macos")]
     run_loop: AtomicPtr<c_void>,
 }
@@ -79,8 +110,10 @@ impl InputActivityMonitorInner {
             expected_marker,
             available: AtomicBool::new(false),
             running: AtomicBool::new(true),
-            total_sequence: AtomicU64::new(0),
+            event_version: AtomicU64::new(0),
             hardware_sequence: AtomicU64::new(0),
+            hardware_pid: AtomicU32::new(0),
+            hardware_pid_since: AtomicU64::new(0),
             hardware_mouse_move_sequence: AtomicU64::new(0),
             hardware_mouse_button_sequence: AtomicU64::new(0),
             hardware_mouse_wheel_sequence: AtomicU64::new(0),
@@ -94,16 +127,31 @@ impl InputActivityMonitorInner {
             unknown_sequence: AtomicU64::new(0),
             #[cfg(windows)]
             thread_id: AtomicU32::new(0),
+            #[cfg(windows)]
+            foreground_epoch: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             run_loop: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
     fn record(&self, source: InputSource, kind: InputEventKind) {
-        self.total_sequence.fetch_add(1, Ordering::Relaxed);
+        self.record_to(source, kind, 0);
+    }
+
+    fn record_to(&self, source: InputSource, kind: InputEventKind, target_pid: u32) {
+        // Each platform has exactly one hook thread. Publish a whole event,
+        // so a snapshot cannot pair a new counter with the preceding PID.
+        self.event_version.fetch_add(1, Ordering::Relaxed);
+        // Pair with snapshot's acquire fence. Seeing any new counter must
+        // also make the in-progress version visible on weakly ordered CPUs.
+        std::sync::atomic::fence(Ordering::Release);
         match source {
             InputSource::Hardware => {
-                self.hardware_sequence.fetch_add(1, Ordering::Relaxed);
+                let previous = self.hardware_sequence.fetch_add(1, Ordering::Relaxed);
+                if self.hardware_pid.load(Ordering::Relaxed) != target_pid {
+                    self.hardware_pid.store(target_pid, Ordering::Relaxed);
+                    self.hardware_pid_since.store(previous, Ordering::Relaxed);
+                }
                 match kind {
                     InputEventKind::Keyboard => {
                         self.hardware_keyboard_sequence
@@ -153,12 +201,31 @@ impl InputActivityMonitorInner {
                 self.unknown_sequence.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.event_version.fetch_add(1, Ordering::Release);
     }
 
     fn snapshot(&self) -> InputActivitySnapshot {
+        loop {
+            let version = self.event_version.load(Ordering::Acquire);
+            if version & 1 == 0 {
+                let snapshot = self.read_counters(version / 2);
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.event_version.load(Ordering::Relaxed) == version {
+                    return snapshot;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn read_counters(&self, total_sequence: u64) -> InputActivitySnapshot {
         InputActivitySnapshot {
-            total_sequence: self.total_sequence.load(Ordering::Acquire),
+            total_sequence,
             hardware_sequence: self.hardware_sequence.load(Ordering::Acquire),
+            hardware_pid: self.hardware_pid.load(Ordering::Relaxed),
+            hardware_pid_since: self.hardware_pid_since.load(Ordering::Relaxed),
+            #[cfg(windows)]
+            foreground_epoch: self.foreground_epoch.load(Ordering::Acquire),
             hardware_mouse_move_sequence: self.hardware_mouse_move_sequence.load(Ordering::Acquire),
             hardware_mouse_button_sequence: self
                 .hardware_mouse_button_sequence
@@ -308,11 +375,22 @@ impl InputActivityMonitor {
     }
 
     pub fn available(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if !self.inner.run_loop.load(Ordering::Acquire).is_null()
+            && !unsafe { CGPreflightListenEventAccess() }
+        {
+            // A temporary loss of access leaves a gap in every outstanding
+            // baseline. Do not resume this monitor after such a gap.
+            self.inner.available.store(false, Ordering::Release);
+        }
         self.inner.available.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> InputActivitySnapshot {
-        self.inner.snapshot()
+        let available = self.available();
+        let mut snapshot = self.inner.snapshot();
+        snapshot.monitor_available &= available;
+        snapshot
     }
 
     #[cfg(test)]
@@ -321,6 +399,7 @@ impl InputActivityMonitor {
         inner.available.store(available, Ordering::Release);
         #[cfg(windows)]
         {
+            inner.foreground_epoch.store(1, Ordering::Release);
             Self {
                 inner,
                 hook_thread: std::sync::Mutex::new(None),
@@ -342,6 +421,22 @@ impl InputActivityMonitor {
     #[cfg(test)]
     pub(crate) fn record_for_test(&self, source: InputSource, kind: InputEventKind) {
         self.inner.record(source, kind);
+    }
+
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    pub(super) fn hardware_for_test(&self, kind: InputEventKind, target_pid: u32) {
+        self.inner
+            .record_to(InputSource::Hardware, kind, target_pid);
+    }
+
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    pub(super) fn disconnect_for_test(&self) {
+        self.inner.available.store(false, Ordering::Release);
+    }
+
+    #[cfg(all(windows, test))]
+    pub(super) fn foreground_for_test(&self, epoch: u64) {
+        self.inner.foreground_epoch.store(epoch, Ordering::Release);
     }
 }
 
@@ -369,7 +464,6 @@ impl Drop for InputActivityMonitor {
 impl Drop for InputActivityMonitor {
     fn drop(&mut self) {
         self.inner.running.store(false, Ordering::Release);
-        GLOBAL_MONITOR.store(std::ptr::null_mut(), Ordering::Release);
         let thread_id = self.inner.thread_id.load(Ordering::Acquire);
         if thread_id != 0 {
             unsafe {
@@ -384,6 +478,9 @@ impl Drop for InputActivityMonitor {
             .take()
         {
             let _ = thread.join();
+            // Only the owning broker can retire the global hooks. A second
+            // (unavailable) broker must not disable an existing monitor.
+            GLOBAL_MONITOR.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 }
@@ -428,7 +525,8 @@ unsafe fn record_hook_event(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP,
     };
 
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
@@ -442,7 +540,14 @@ unsafe fn record_hook_event(
             event.dwExtraInfo,
             monitor.expected_marker,
         );
-        monitor.record(source, InputEventKind::Keyboard);
+        // System keys can be consumed by the shell or a menu rather than
+        // the focused control. Count them, but never grant shared input.
+        let pid = if source == InputSource::Hardware && matches!(message, WM_KEYDOWN | WM_KEYUP) {
+            win_route::candidate_pid(None)
+        } else {
+            0
+        };
+        monitor.record_to(source, InputEventKind::Keyboard, pid);
         return;
     }
 
@@ -455,6 +560,8 @@ unsafe fn record_hook_event(
             | WM_RBUTTONUP
             | WM_MBUTTONDOWN
             | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
             | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL
     ) {
@@ -473,7 +580,14 @@ unsafe fn record_hook_event(
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => InputEventKind::MouseWheel,
             _ => InputEventKind::MouseButton,
         };
-        monitor.record(source, kind);
+        let pid = if source == InputSource::Hardware {
+            win_route::candidate_pid(Some(event.pt))
+        } else {
+            0
+        };
+        monitor.record_to(source, kind, pid);
+    } else {
+        monitor.record(InputSource::Unknown, InputEventKind::Unknown);
     }
 }
 
@@ -519,6 +633,10 @@ fn hook_thread_main(
         return;
     }
 
+    let foreground_hook = win_route::watch_foreground();
+    if !foreground_hook.is_null() {
+        inner.foreground_epoch.store(1, Ordering::Release);
+    }
     inner.available.store(true, Ordering::Release);
     let _ = ready_sender.send(true);
     let mut message = unsafe { std::mem::zeroed::<MSG>() };
@@ -533,6 +651,9 @@ fn hook_thread_main(
         }
     }
     unsafe {
+        if !foreground_hook.is_null() {
+            windows_sys::Win32::UI::Accessibility::UnhookWinEvent(foreground_hook);
+        }
         UnhookWindowsHookEx(keyboard_hook);
         UnhookWindowsHookEx(mouse_hook);
     }
@@ -575,7 +696,23 @@ extern "C" {
         user_info: *mut c_void,
     ) -> *const c_void;
     fn CGEventTapEnable(tap: *const c_void, enable: u8);
+    fn CGEventTapIsEnabled(tap: *const c_void) -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
+}
+
+#[cfg(target_os = "macos")]
+fn mac_source(marker: i64, expected_marker: usize, source_pid: i64) -> InputSource {
+    if marker == expected_marker as i64 {
+        InputSource::AliceInjected
+    } else if marker != 0 || source_pid > 0 {
+        // A process can post an event without setting custom user data.
+        InputSource::OtherInjected
+    } else if source_pid == 0 {
+        InputSource::Hardware
+    } else {
+        InputSource::Unknown
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -586,16 +723,26 @@ unsafe extern "C" fn mac_event_tap_callback(
     _user_info: *mut c_void,
 ) -> *const c_void {
     let pointer = GLOBAL_MONITOR.load(Ordering::Acquire);
-    if pointer.is_null() || event.is_null() {
+    if pointer.is_null() {
         return event;
     }
     let monitor = &*pointer;
     if !monitor.running.load(Ordering::Acquire) {
         return event;
     }
+    // kCGEventTapDisabledByTimeout / kCGEventTapDisabledByUserInput can
+    // arrive without a CGEvent. An interrupted stream cannot prove safety.
+    if matches!(event_type, 0xFFFF_FFFE | 0xFFFF_FFFF) {
+        monitor.available.store(false, Ordering::Release);
+        return event;
+    }
+    if event.is_null() {
+        monitor.record(InputSource::Unknown, InputEventKind::Unknown);
+        return event;
+    }
     let kind = match event_type {
-        5 | 6 => InputEventKind::MouseMove,
-        1 | 2 | 3 | 4 | 7 | 8 | 9 => InputEventKind::MouseButton,
+        5 => InputEventKind::MouseMove,
+        1..=4 | 6..=9 | 25..=27 => InputEventKind::MouseButton,
         10..=12 => InputEventKind::Keyboard,
         22 => InputEventKind::MouseWheel,
         _ => {
@@ -603,15 +750,16 @@ unsafe extern "C" fn mac_event_tap_callback(
             return event;
         }
     };
-    let marker = CGEventGetIntegerValueField(event, 42);
-    let source = if marker == monitor.expected_marker as i64 {
-        InputSource::AliceInjected
-    } else if marker != 0 {
-        InputSource::OtherInjected
-    } else {
-        InputSource::Hardware
-    };
-    monitor.record(source, kind);
+    const TARGET_PID: u32 = 40;
+    const SOURCE_PID: u32 = 41;
+    const SOURCE_USER_DATA: u32 = 42;
+    let source = mac_source(
+        CGEventGetIntegerValueField(event, SOURCE_USER_DATA),
+        monitor.expected_marker,
+        CGEventGetIntegerValueField(event, SOURCE_PID),
+    );
+    let target_pid = u32::try_from(CGEventGetIntegerValueField(event, TARGET_PID)).unwrap_or(0);
+    monitor.record_to(source, kind, target_pid);
     event
 }
 
@@ -632,11 +780,18 @@ fn mac_event_tap_thread_main(
         | (1u64 << 10)
         | (1u64 << 11)
         | (1u64 << 12)
-        | (1u64 << 22);
+        | (1u64 << 22)
+        | (1u64 << 25)
+        | (1u64 << 26)
+        | (1u64 << 27);
 
+    // kCGAnnotatedSessionEventTap observes Quartz's intended recipient.
+    // Earlier HID taps cannot distinguish a wheel event over a background
+    // window from one delivered to the front application.
+    const ANNOTATED_SESSION_TAP: u32 = 2;
     let tap = unsafe {
         CGEventTapCreate(
-            0,
+            ANNOTATED_SESSION_TAP,
             0,
             1,
             EVENT_MASK,
@@ -662,9 +817,12 @@ fn mac_event_tap_thread_main(
         CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, 1);
     }
-    inner.available.store(true, Ordering::Release);
-    let _ = ready_sender.send(true);
-    unsafe { CFRunLoopRun() };
+    let available = unsafe { CGEventTapIsEnabled(tap) && CGPreflightListenEventAccess() };
+    inner.available.store(available, Ordering::Release);
+    let _ = ready_sender.send(available);
+    if available {
+        unsafe { CFRunLoopRun() };
+    }
     inner.running.store(false, Ordering::Release);
     inner.available.store(false, Ordering::Release);
     inner
@@ -674,6 +832,87 @@ fn mac_event_tap_thread_main(
         CFRelease(source);
         CFRelease(tap);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_event_attribution_distinguishes_unmarked_process_input() {
+    let marker = ALICE_COMPUTER_INPUT_MARKER;
+    assert_eq!(
+        mac_source(marker as i64, marker, 17),
+        InputSource::AliceInjected
+    );
+    assert_eq!(mac_source(99, marker, 0), InputSource::OtherInjected);
+    assert_eq!(mac_source(0, marker, 17), InputSource::OtherInjected);
+    assert_eq!(mac_source(0, marker, 0), InputSource::Hardware);
+    assert_eq!(mac_source(0, marker, -1), InputSource::Unknown);
+}
+
+#[test]
+fn concurrent_reads_never_mix_destination_and_counters_across_events() {
+    use InputEventKind::{Keyboard, MouseButton, MouseMove, MouseWheel};
+    use InputSource::{AliceInjected, Hardware, OtherInjected, Unknown};
+
+    // Every prefix of this stream has a known complete snapshot. Synchronize
+    // only the start of each burst; reads inside a burst race the hook.
+    let stream = [
+        (Hardware, Keyboard, 20),
+        (Hardware, MouseWheel, 20),
+        (Hardware, MouseButton, 42),
+        (Hardware, MouseMove, 0),
+        (AliceInjected, Keyboard, 20),
+        (OtherInjected, MouseWheel, 42),
+        (Unknown, Keyboard, 0),
+        (OtherInjected, Keyboard, 20),
+    ];
+    let monitor = InputActivityMonitorInner::new(ALICE_COMPUTER_INPUT_MARKER);
+    const BURSTS: u64 = 32;
+    const REPEATS: u64 = 256;
+    std::thread::scope(|scope| {
+        let (start, ready) = std::sync::mpsc::sync_channel(0);
+        let writer = &monitor;
+        scope.spawn(move || {
+            for _ in 0..BURSTS {
+                start.send(()).unwrap();
+                for _ in 0..REPEATS {
+                    for (source, kind, pid) in stream {
+                        writer.record_to(source, kind, pid);
+                    }
+                }
+            }
+        });
+        for burst in 0..BURSTS {
+            ready.recv().unwrap();
+            for _ in 0..REPEATS {
+                let s = monitor.snapshot();
+                let rounds = s.total_sequence / 8;
+                let offset = s.total_sequence % 8;
+                assert!((burst * REPEATS..=(burst + 1) * REPEATS).contains(&rounds));
+                let count = |i| rounds + u64::from(offset >= i);
+                assert_eq!(s.hardware_keyboard_sequence, count(1));
+                assert_eq!(s.hardware_mouse_wheel_sequence, count(2));
+                assert_eq!(s.hardware_mouse_button_sequence, count(3));
+                assert_eq!(s.hardware_mouse_move_sequence, count(4));
+                assert_eq!(s.alice_injected_sequence, count(5));
+                assert_eq!(s.other_injected_mouse_wheel_sequence, count(6));
+                assert_eq!(s.unknown_sequence, count(7));
+                assert_eq!(s.other_injected_keyboard_sequence, rounds);
+                assert_eq!(s.other_injected_sequence, count(6) + rounds);
+                assert_eq!(s.hardware_sequence, rounds * 4 + offset.min(4));
+                let (pid, run) = match offset {
+                    1 | 2 => (20, offset),
+                    3 => (42, 1),
+                    _ => (0, 1),
+                };
+                assert_eq!(s.hardware_pid, pid);
+                assert_eq!(
+                    s.hardware_pid_since,
+                    s.hardware_sequence.saturating_sub(run)
+                );
+            }
+        }
+    });
+    assert_eq!(monitor.snapshot().total_sequence, BURSTS * REPEATS * 8);
 }
 
 #[cfg(all(test, windows))]

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dialog fixture</title>
+<p id="status">Dialogs ready</p>
+<button id="ask">Ask</button>
+<button id="chain">Chain</button>
+<button id="async">Later</button>
+<button id="protect">Protect changes</button>
+<script>
+  const statusLine = document.querySelector("#status");
+  let prompts = 0;
+  document.querySelector("#protect").onclick = e => {
+    if (!e.isTrusted) return;
+    window.onbeforeunload = event => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    statusLine.textContent = "Navigation guarded";
+  };
+  document.querySelector("#ask").onclick = e => {
+    if (!e.isTrusted) return;
+    prompts++;
+    const answer = prompt("Enter a label", "default-canary");
+    statusLine.textContent = answer === "你好 café" ? "Prompt accepted " + prompts : "Unexpected answer";
+  };
+  document.querySelector("#chain").onclick = e => {
+    if (!e.isTrusted) return;
+    const answer = confirm("Continue?");
+    alert("Decision recorded");
+    statusLine.textContent = answer ? "Confirmed" : "Declined";
+  };
+  document.querySelector("#async").onclick = e => {
+    if (!e.isTrusted) return;
+    setTimeout(() => {
+      alert("From timer");
+      statusLine.textContent = "Timer resumed";
+    }, 150);
+  };
+</script>

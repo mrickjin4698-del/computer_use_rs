@@ -39,10 +39,16 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::Command,
-    sync::Once,
+    sync::{Arc, Once},
     thread,
     time::{Duration, Instant, SystemTime},
 };
+
+mod ax_gestures;
+mod ax_target;
+mod file_delivery;
+mod window_capture;
+use ax_target::{ax_children, ax_target_record, find_ax_window, AxElement, AxWindow};
 
 type CFIndex = isize;
 type CFTypeID = usize;
@@ -50,10 +56,8 @@ type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 type CFDictionaryRef = *const c_void;
-type CFDataRef = *const c_void;
 type CGImageRef = *const c_void;
 type CGDisplayModeRef = *const c_void;
-type CGDataProviderRef = *const c_void;
 type CGEventRef = *const c_void;
 type CGEventSourceRef = *const c_void;
 
@@ -82,6 +86,7 @@ struct CGRect {
 extern "C" {
     fn CFRelease(value: CFTypeRef);
     fn CFRetain(value: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
     fn CFGetTypeID(value: CFTypeRef) -> CFTypeID;
     fn CFArrayGetTypeID() -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
@@ -109,8 +114,6 @@ extern "C" {
     fn CFNumberGetValue(number: CFTypeRef, number_type: c_int, value: *mut c_void) -> u8;
     fn CFNumberCreate(allocator: CFTypeRef, number_type: c_int, value: *const c_void) -> CFTypeRef;
     fn CFBooleanGetValue(value: CFTypeRef) -> u8;
-    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
-    fn CFDataGetLength(data: CFDataRef) -> CFIndex;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -128,10 +131,11 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCreateApplication(process_id: i32) -> CFTypeRef;
+    fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCopyElementAtPosition(
         application: CFTypeRef,
-        x: f64,
-        y: f64,
+        x: f32,
+        y: f32,
         element: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementGetPid(element: CFTypeRef, process_id: *mut i32) -> i32;
@@ -139,6 +143,13 @@ extern "C" {
         element: CFTypeRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        index: CFIndex,
+        max_values: CFIndex,
+        values: *mut CFArrayRef,
     ) -> i32;
     fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFArrayRef) -> i32;
     fn AXUIElementIsAttributeSettable(
@@ -178,10 +189,20 @@ extern "C" {
     fn CGImageRelease(image: CGImageRef);
     fn CGImageGetWidth(image: CGImageRef) -> usize;
     fn CGImageGetHeight(image: CGImageRef) -> usize;
-    fn CGImageGetBytesPerRow(image: CGImageRef) -> usize;
-    fn CGImageGetBitmapInfo(image: CGImageRef) -> u32;
-    fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
-    fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
+    static kCGColorSpaceSRGB: CFStringRef;
+    fn CGColorSpaceCreateWithName(name: CFStringRef) -> *const c_void;
+    fn CGColorSpaceRelease(space: *const c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *const c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: CGImageRef);
+    fn CGContextRelease(context: *mut c_void);
     fn CGRectMakeWithDictionaryRepresentation(dictionary: CFDictionaryRef, rect: *mut CGRect)
         -> u8;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
@@ -222,7 +243,9 @@ const CF_NUMBER_DOUBLE: c_int = 13;
 const AX_VALUE_CGPOINT: u32 = 1;
 const AX_VALUE_CGSIZE: u32 = 2;
 const AX_ERROR_SUCCESS: i32 = 0;
+const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const AX_ERROR_ACTION_UNSUPPORTED: i32 = -25206;
 const AX_ERROR_NO_VALUE: i32 = -25212;
 const CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
 const CG_WINDOW_LIST_OPTION_EXCLUDE_DESKTOP: u32 = 1 << 4;
@@ -259,6 +282,7 @@ const FRAME_STORE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const FRAME_STORE_MAX_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 const FRAME_TOMBSTONE_LIMIT: usize = 64;
 const MAX_HOLD_KEY_MS: u32 = 5_000;
+const MAX_SEMANTIC_TEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct NativeFrameStoreStats {
@@ -317,10 +341,8 @@ struct VirtualCursorState {
 #[derive(Clone)]
 struct MacElementRecord {
     semantic: alice_computer_use_core::ComputerElement,
-    process_id: u32,
-    window_index: usize,
-    child_path: Vec<usize>,
-    window_id: WindowId,
+    window: Arc<AxWindow>,
+    element: AxElement,
     password: bool,
 }
 
@@ -329,15 +351,89 @@ struct MacSemanticSessionState {
     nonce: u64,
     generation: u64,
     current: HashMap<ElementId, MacElementRecord>,
-    snapshot: Vec<alice_computer_use_core::ComputerElement>,
     observed_window: Option<WindowId>,
+}
+
+impl MacSemanticSessionState {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.current.clear();
+        self.observed_window = None;
+    }
+
+    fn finish_dispatch(
+        &mut self,
+        action: &SemanticAction,
+        dispatch: Result<(), ComputerError>,
+        readback: impl FnOnce() -> Result<SemanticActionVerification, ComputerError>,
+    ) -> Result<(SemanticActionStatus, SemanticActionVerification), ComputerError> {
+        let (status, mut verification) = match dispatch {
+            Err(error)
+                if execution_outcome_from_error(&error)
+                    == ComputerExecutionOutcome::OutcomeUnknown =>
+            {
+                (
+                    SemanticActionStatus::OutcomeUnknown,
+                    SemanticActionVerification {
+                        detail: Some(error.to_string()),
+                        ..Default::default()
+                    },
+                )
+            }
+            // A definite refusal (e.g. action unsupported) hasn't changed
+            // state and may still permit a caller-authorized fallback.
+            Err(error) => return Err(error),
+            // AXPress has no generic postcondition. A button may legitimately
+            // disappear, so never resolve or press it again after delivery.
+            Ok(()) if matches!(action, SemanticAction::Invoke { .. }) => (
+                SemanticActionStatus::Performed,
+                SemanticActionVerification {
+                    detail: Some(
+                        "AXPress was dispatched. Observe the application to verify its effect."
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+            Ok(()) => match readback() {
+                Ok(value) if value.verified => (SemanticActionStatus::Performed, value),
+                Ok(value) => (SemanticActionStatus::VerificationFailed, value),
+                Err(error) => (
+                    SemanticActionStatus::OutcomeUnknown,
+                    SemanticActionVerification {
+                        detail: Some(format!("AX action dispatched but readback failed: {error}")),
+                        ..Default::default()
+                    },
+                ),
+            },
+        };
+        if verification.verified && matches!(action, SemanticAction::Focus { .. }) {
+            for record in self.current.values_mut() {
+                record.semantic.focused = &record.semantic.id == action.element_id();
+            }
+        } else {
+            self.invalidate();
+        }
+        let verified = verification.verified;
+        verification.detail.get_or_insert_with(|| {
+            if verified {
+                "AX action completed and post-action state was verified".into()
+            } else {
+                "AX action completed but post-action state could not be verified".into()
+            }
+        });
+        Ok((status, verification))
+    }
 }
 
 struct StoredFrame {
     metadata: CaptureFrameMetadata,
+    window: Option<(WindowId, Rect)>,
     pixels: Vec<u8>,
     encoded_png: Option<Vec<u8>>,
 }
+
+type NativeCapture = (Vec<u8>, u32, u32, u32);
 
 /// Long-lived ScreenCaptureKit bridge. The helper is deliberately a separate
 /// app bundle so macOS TCC can associate Screen Recording with a stable Bundle
@@ -358,7 +454,7 @@ impl SwiftCaptureClient {
         ));
         let _ = std::fs::remove_file(&socket_path);
         Command::new("/usr/bin/open")
-            .args(["-n", "-a"])
+            .args(["-g", "-n", "-a"])
             .arg(path)
             .args(["--args", "--socket"])
             .arg(&socket_path)
@@ -415,15 +511,8 @@ impl SwiftCaptureClient {
         )))
     }
 
-    fn capture_display(
-        &mut self,
-        display_id: u32,
-    ) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+    fn capture(&self, request: serde_json::Value) -> Result<NativeCapture, ComputerError> {
         let mut stream = self.connect()?;
-        let request = serde_json::json!({
-            "method": "capture_display",
-            "display_id": display_id,
-        });
         serde_json::to_writer(&mut stream, &request).map_err(|error| {
             ComputerError::Backend(format!("failed to write Swift capture request: {error}"))
         })?;
@@ -442,7 +531,9 @@ impl SwiftCaptureClient {
         let response: serde_json::Value = serde_json::from_str(&line).map_err(|error| {
             ComputerError::Backend(format!("invalid Swift capture response: {error}"))
         })?;
-        if !response
+        if request["method"] == "capture_window" {
+            window_capture::validate_reply(&request, &response)?;
+        } else if !response
             .get("ok")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
@@ -486,7 +577,12 @@ impl SwiftCaptureClient {
         let expected = (stride as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| ComputerError::Backend("Swift capture byte count overflow".into()))?;
-        if data_bytes != expected || data_bytes > FRAME_STORE_MAX_BYTES {
+        if width == 0
+            || height == 0
+            || width.checked_mul(4) != Some(stride)
+            || data_bytes != expected
+            || data_bytes > FRAME_STORE_MAX_BYTES
+        {
             return Err(ComputerError::Backend(
                 "Swift capture returned an invalid or oversized pixel buffer".into(),
             ));
@@ -518,15 +614,16 @@ fn swift_capture_helper_path() -> Option<PathBuf> {
         if path.is_dir() {
             let bundled = path.join("Contents/MacOS/alice-computer-native");
             if bundled.is_file() {
-                return Some(bundled);
+                return Some(path);
             }
         }
     }
     let executable = std::env::current_exe().ok()?;
-    let bundled = executable
-        .parent()?
-        .join("AliceComputerNative.app/Contents/MacOS/alice-computer-native");
-    bundled.is_file().then_some(bundled)
+    let bundled = executable.parent()?.join("AliceComputerNative.app");
+    bundled
+        .join("Contents/MacOS/alice-computer-native")
+        .is_file()
+        .then_some(bundled)
 }
 
 #[derive(Default)]
@@ -689,6 +786,7 @@ pub struct MacNativeBackend {
     initialized: bool,
     topology: Option<MacTopology>,
     swift_capture: Option<SwiftCaptureClient>,
+    deliveries: HashMap<ComputerSessionId, alice_computer_files::FileStore>,
     next_frame: u64,
     frames: HashMap<ComputerSessionId, FrameStore>,
     pressed: HashMap<ComputerSessionId, PressedState>,
@@ -703,6 +801,7 @@ impl MacNativeBackend {
             initialized: false,
             topology: None,
             swift_capture: None,
+            deliveries: HashMap::new(),
             next_frame: 0,
             frames: HashMap::new(),
             pressed: HashMap::new(),
@@ -885,14 +984,6 @@ impl MacNativeBackend {
         self.topology.as_ref().ok_or(ComputerError::NotInitialized)
     }
 
-    fn validate_display_id(&self, display_id: &DisplayId) -> Result<(), ComputerError> {
-        if self.topology()?.displays.contains_key(display_id) {
-            Ok(())
-        } else {
-            Err(ComputerError::UnknownDisplay(display_id.to_string()))
-        }
-    }
-
     fn primary_display(&self) -> Result<(DisplayId, MacDisplay, DisplayInfo), ComputerError> {
         let native = self.topology()?;
         let id = native
@@ -940,17 +1031,21 @@ impl MacNativeBackend {
         self.frames.entry(session.clone()).or_default()
     }
 
-    fn capture_native_display(
-        &mut self,
-        display_id: u32,
-    ) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+    fn swift_capture_client(&mut self) -> Result<Option<&SwiftCaptureClient>, ComputerError> {
         if self.swift_capture.is_none() {
             if let Some(path) = swift_capture_helper_path() {
                 self.swift_capture = Some(SwiftCaptureClient::spawn(&path)?);
             }
         }
-        if let Some(helper) = self.swift_capture.as_mut() {
-            return helper.capture_display(display_id);
+        Ok(self.swift_capture.as_ref())
+    }
+
+    fn capture_native_display(&mut self, display_id: u32) -> Result<NativeCapture, ComputerError> {
+        if let Some(helper) = self.swift_capture_client()? {
+            return helper.capture(serde_json::json!({
+                "method": "capture_display",
+                "display_id": display_id,
+            }));
         }
         capture_native_display_core(display_id)
     }
@@ -960,20 +1055,35 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         display_id: &DisplayId,
     ) -> Result<CaptureFrameMetadata, ComputerError> {
-        self.validate_display_id(display_id)?;
-        let (generation, display) = {
-            let topology = self.topology()?;
-            (
-                topology.topology.topology_generation,
-                topology
-                    .displays
-                    .get(display_id)
-                    .cloned()
-                    .ok_or_else(|| ComputerError::UnknownDisplay(display_id.to_string()))?,
-            )
-        };
+        let display = self
+            .topology()?
+            .displays
+            .get(display_id)
+            .cloned()
+            .ok_or_else(|| ComputerError::UnknownDisplay(display_id.to_string()))?;
         let started = Instant::now();
-        let (mut pixels, width, height, stride) = self.capture_native_display(display.native_id)?;
+        let capture = self.capture_native_display(display.native_id)?;
+        self.store_capture(
+            session,
+            display_id,
+            display.global_bounds,
+            None,
+            capture,
+            started,
+        )
+    }
+
+    fn store_capture(
+        &mut self,
+        session: &ComputerSessionId,
+        display_id: &DisplayId,
+        bounds: Rect,
+        window: Option<&WindowId>,
+        capture: NativeCapture,
+        started: Instant,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        let generation = self.topology()?.topology.topology_generation;
+        let (mut pixels, width, height, stride) = capture;
         let frame_id = FrameId::new(format!("mac-frame-{generation}-{}", self.next_frame));
         self.next_frame = self.next_frame.saturating_add(1);
         // `CGDisplayBounds` and CGEvent coordinates are expressed in logical
@@ -983,15 +1093,20 @@ impl MacNativeBackend {
         // reports the user-selected logical mode, not the image backing size.
         // The captured image is the authoritative source for screenshot
         // pixel normalization.
-        let pixel_to_desktop_scale = capture_pixel_scale(display.global_bounds, width, height);
-        if let Some(cursor) = self.virtual_cursor.get(session) {
+        let pixel_to_desktop_scale = capture_pixel_scale(bounds, width, height);
+        // A desktop cursor can belong to an unrelated, overlapping window.
+        if let Some(cursor) = self
+            .virtual_cursor
+            .get(session)
+            .filter(|_| window.is_none())
+        {
             draw_virtual_cursor(
                 &mut pixels,
                 width,
                 height,
                 stride,
                 cursor,
-                display.global_bounds.origin,
+                bounds.origin,
                 pixel_to_desktop_scale,
             );
         }
@@ -1000,7 +1115,7 @@ impl MacNativeBackend {
             display_id: display_id.clone(),
             topology_generation: generation,
             coordinate_space: CoordinateSpace::ScreenshotPixel,
-            desktop_origin: display.global_bounds.origin,
+            desktop_origin: bounds.origin,
             width,
             height,
             pixel_format: FramePixelFormat::Bgra8,
@@ -1018,6 +1133,7 @@ impl MacNativeBackend {
         let store_started = Instant::now();
         self.frame_store_mut(session).insert(StoredFrame {
             metadata: metadata.clone(),
+            window: window.map(|id| (id.clone(), bounds)),
             pixels,
             encoded_png: None,
         })?;
@@ -1170,6 +1286,7 @@ impl MacNativeBackend {
         };
         self.frame_store_mut(session).insert(StoredFrame {
             metadata: metadata.clone(),
+            window: None,
             pixels: canvas,
             encoded_png: None,
         })?;
@@ -1218,6 +1335,29 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         coordinate: &Coordinate,
     ) -> Result<(CGPoint, String), ComputerError> {
+        self.resolve_coordinate(session, coordinate, None)
+    }
+
+    fn background_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: &WindowRecord,
+    ) -> Result<(CGPoint, String), ComputerError> {
+        self.resolve_coordinate(session, coordinate, Some(target))
+    }
+
+    fn resolve_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: Option<&WindowRecord>,
+    ) -> Result<(CGPoint, String), ComputerError> {
+        if coordinate.frame_id.is_some() && coordinate.space != CoordinateSpace::ScreenshotPixel {
+            return Err(ComputerError::InvalidCoordinate(
+                "a frame id requires screenshot pixel coordinates".into(),
+            ));
+        }
         if coordinate.extent.width <= 0.0
             || coordinate.extent.height <= 0.0
             || coordinate.dpi.x <= 0.0
@@ -1271,6 +1411,20 @@ impl MacNativeBackend {
                         "screenshot frame {frame_id} is not owned by this session"
                     ))
                 })?;
+                if let Some((id, bounds)) =
+                    store.frames.get(frame_id).and_then(|f| f.window.as_ref())
+                {
+                    let current = target.filter(|window| window.id == *id).ok_or_else(|| {
+                        ComputerError::InvalidCoordinate(
+                            "window frame requires a background action on its source window".into(),
+                        )
+                    })?;
+                    if current.bounds != *bounds {
+                        return Err(ComputerError::StaleDisplay(
+                            "window moved or resized since capture".into(),
+                        ));
+                    }
+                }
                 let state = store.state(frame_id, topology.topology.topology_generation);
                 if state.state != FrameState::Current {
                     return Err(ComputerError::StaleDisplay(format!(
@@ -1281,6 +1435,7 @@ impl MacNativeBackend {
                 let metadata = state.metadata.ok_or_else(|| {
                     ComputerError::StaleDisplay(format!("screenshot frame {frame_id} unavailable"))
                 })?;
+                validate_frame_point(coordinate, &metadata)?;
                 let scale = metadata.pixel_to_desktop_scale.unwrap_or(metadata.scale);
                 if !scale.x.is_finite() || !scale.y.is_finite() || scale.x <= 0.0 || scale.y <= 0.0
                 {
@@ -1328,8 +1483,24 @@ impl MacNativeBackend {
             })
     }
 
-    fn background_window(&self, target: &WindowId) -> Result<WindowRecord, ComputerError> {
-        enumerate_window_records()?
+    fn background_window(
+        &self,
+        target: &WindowId,
+        action: &ComputerAction,
+    ) -> Result<WindowRecord, ComputerError> {
+        let windows = enumerate_window_records()?;
+        if matches!(
+            action,
+            ComputerAction::Click { .. }
+                | ComputerAction::DoubleClick { .. }
+                | ComputerAction::RightClick { .. }
+                | ComputerAction::Drag { .. }
+                | ComputerAction::Scroll { .. }
+                | ComputerAction::TypeText { at: Some(_), .. }
+        ) {
+            return ax_target_record(windows, target);
+        }
+        windows
             .into_iter()
             .find(|window| &window.id == target)
             .ok_or_else(|| ComputerError::TargetUnavailable(format!("window {target} is gone")))
@@ -1402,8 +1573,9 @@ impl MacNativeBackend {
         &mut self,
         session: &ComputerSessionId,
         coordinate: &Coordinate,
+        target: &WindowRecord,
     ) -> Result<(CGPoint, String), ComputerError> {
-        let (point, detail) = self.coordinate(session, coordinate)?;
+        let (point, detail) = self.background_coordinate(session, coordinate, target)?;
         let state = self.virtual_cursor.entry(session.clone()).or_default();
         state.position = Some(Point {
             x: point.x,
@@ -1431,33 +1603,9 @@ impl MacNativeBackend {
         &self,
         target: &WindowRecord,
         point: CGPoint,
-    ) -> Result<CFTypeRef, ComputerError> {
-        if !contains(
-            target.bounds,
-            Point {
-                x: point.x,
-                y: point.y,
-            },
-        ) {
-            return Err(ComputerError::InvalidCoordinate(
-                "coordinate is outside the target window".into(),
-            ));
-        }
-        let application = unsafe { AXUIElementCreateApplication(target.process_id as i32) };
-        if application.is_null() {
-            return Err(ComputerError::AccessDenied(
-                "AXUIElementCreateApplication returned null".into(),
-            ));
-        }
-        let mut element = std::ptr::null();
-        let result = unsafe {
-            AXUIElementCopyElementAtPosition(application, point.x, point.y, &mut element)
-        };
-        unsafe { CFRelease(application) };
-        if result != AX_ERROR_SUCCESS || element.is_null() {
-            return Err(ax_error("AXUIElementCopyElementAtPosition", result));
-        }
-        Ok(element)
+        expected: Option<&MacElementRecord>,
+    ) -> Result<AxElement, ComputerError> {
+        AxElement::hit_test(target, point, expected, false)
     }
 
     fn background_pointer_action(
@@ -1465,31 +1613,48 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         target: &WindowRecord,
         action: &ComputerAction,
+        expected: Option<&MacElementRecord>,
     ) -> Result<String, ComputerError> {
         match action {
             ComputerAction::MovePointer { to } => {
-                let (_, detail) = self.virtual_cursor_move(session, to)?;
+                let (_, detail) = self.virtual_cursor_move(session, to, target)?;
                 Ok(format!("route=background_virtual_cursor; {detail}"))
             }
             ComputerAction::Click { at } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
-                let element = self.background_element_at(target, point)?;
-                let result = ax_perform_action(element, "AXPress");
-                unsafe { CFRelease(element) };
-                result?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                // Only a validated single-window image can show a button
+                // underneath another window of the same application.
+                let isolated = at
+                    .frame_id
+                    .as_ref()
+                    .and_then(|id| self.frames.get(session)?.frames.get(id))
+                    .is_some_and(|frame| frame.window.is_some());
+                let hit = AxElement::hit_test(target, point, expected, isolated)?;
+                let element = hit.raw();
+                ax_perform_action(element, "AXPress")?;
                 Ok(format!("route=background_ax_press; {detail}"))
             }
+            ComputerAction::RightClick { at } => {
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                let hit = self.background_element_at(target, point, expected)?;
+                ax_gestures::show_menu(&hit)?;
+                Ok(format!("route=background_ax_show_menu; {detail}"))
+            }
             ComputerAction::DoubleClick { at } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
-                let element = self.background_element_at(target, point)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                let hit = self.background_element_at(target, point, expected)?;
+                let element = hit.raw();
                 let first = ax_perform_action(element, "AXPress");
                 let second = if first.is_ok() {
                     thread::sleep(Duration::from_millis(25));
-                    ax_perform_action(element, "AXPress")
+                    ax_perform_action(element, "AXPress").map_err(|error| {
+                        ComputerError::Backend(format!(
+                            "OUTCOME_UNKNOWN: first AXPress succeeded, second failed: {error}"
+                        ))
+                    })
                 } else {
                     first
                 };
-                unsafe { CFRelease(element) };
                 second?;
                 Ok(format!("route=background_ax_press; clicks=2; {detail}"))
             }
@@ -1498,38 +1663,47 @@ impl MacNativeBackend {
                 direction,
                 amount,
             } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
-                let element = self.background_element_at(target, point)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                let hit = self.background_element_at(target, point, expected)?;
                 let action_name = match direction {
                     ScrollDirection::Up => "AXScrollUp",
                     ScrollDirection::Down => "AXScrollDown",
                     ScrollDirection::Left => "AXScrollLeft",
                     ScrollDirection::Right => "AXScrollRight",
                 };
-                let result = Self::ax_scroll_background(element, *direction, *amount, action_name);
-                unsafe { CFRelease(element) };
+                let result = Self::ax_scroll_background(hit, *direction, *amount, action_name);
                 let route_detail = match result {
                     Ok(detail) => detail,
-                    Err(ax_error) => {
+                    Err(ax_error) if unsupported_route(&ax_error) => {
                         Self::send_scroll_to_pid(target.process_id, point, *direction, *amount)
                             .map(|pid_detail| format!("{pid_detail}; ax_attempt={ax_error}"))?
                     }
+                    Err(error) => return Err(error),
                 };
                 Ok(format!("{route_detail}; {detail}"))
             }
             ComputerAction::TypeText {
                 text, at: Some(at), ..
             } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
-                let element = self.background_element_at(target, point)?;
-                let focus = if ax_attribute_settable(element, "AXFocused") {
-                    ax_set_attribute(element, "AXFocused", unsafe { kCFBooleanTrue })
-                } else {
-                    ax_perform_action(element, "AXPress")
-                };
-                unsafe { CFRelease(element) };
-                focus?;
-                thread::sleep(Duration::from_millis(10));
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                let hit = self.background_element_at(target, point, expected)?;
+                let element = hit.raw();
+                if ax_attribute_bool(element, "AXFocused") != Some(true) {
+                    // AXPress on an arbitrary hit object might activate a button.
+                    // Require a genuine focus primitive before sending text.
+                    if !ax_attribute_settable(element, "AXFocused") {
+                        return Err(ComputerError::TargetUnavailable(
+                            "AX hit control cannot confirm or acquire keyboard focus; text withheld".into(),
+                        ));
+                    }
+                    ax_set_attribute(element, "AXFocused", unsafe { kCFBooleanTrue })?;
+                    thread::sleep(Duration::from_millis(10));
+                    if ax_attribute_bool(element, "AXFocused") != Some(true) {
+                        return Err(ComputerError::Backend(
+                            "OUTCOME_UNKNOWN: AX focus dispatched but the hit control did not confirm focus; text withheld".into(),
+                        ));
+                    }
+                }
                 let text_detail = self.send_text_to_pid(text, Some(target.process_id))?;
                 Ok(format!(
                     "route=background_ax_focus_pid_text; {detail}; {text_detail}"
@@ -1543,54 +1717,56 @@ impl MacNativeBackend {
     }
 
     fn ax_scroll_background(
-        element: CFTypeRef,
+        mut current: AxElement,
         direction: ScrollDirection,
         amount: u32,
         action_name: &str,
     ) -> Result<String, ComputerError> {
-        // Web content often returns a leaf AX element for CopyElementAtPosition.
-        // Walk its parents before giving up: Safari exposes the actual scroll
-        // container several levels above the hit-tested element.
-        let mut current = unsafe { CFRetain(element) };
+        // Hit testing often returns a leaf in web content. Limit the ancestor
+        // walk and release every retained proxy, including at the depth cap.
+        const MAX_ANCESTOR_DEPTH: usize = 12;
+        let steps = amount.clamp(1, 8);
+        let scrollbar_attribute = match direction {
+            ScrollDirection::Up | ScrollDirection::Down => "AXVerticalScrollBar",
+            ScrollDirection::Left | ScrollDirection::Right => "AXHorizontalScrollBar",
+        };
         let mut last_error = None;
-        for depth in 0..=12 {
-            let steps = amount.clamp(1, 8);
+        for depth in 0..=MAX_ANCESTOR_DEPTH {
             let mut action_result = Ok(());
-            for _ in 0..steps {
-                action_result = ax_perform_action(current, action_name);
-                if action_result.is_err() {
+            for completed in 0..steps {
+                action_result = ax_perform_action(current.raw(), action_name);
+                if let Err(error) = &action_result {
+                    if completed > 0 {
+                        return Err(ComputerError::Backend(format!(
+                            "OUTCOME_UNKNOWN: AX scroll stopped after {completed} steps: {error}"
+                        )));
+                    }
                     break;
                 }
             }
             match action_result {
-                Ok(()) => {
-                    unsafe { CFRelease(current) };
-                    return Ok(format!(
+                Ok(()) => return Ok(format!(
                     "route=background_ax_scroll; action={action_name}; ancestor_depth={depth}; steps={steps}"
-                ));
-                }
-                Err(error) => last_error = Some(error),
+                )),
+                Err(error) if unsupported_route(&error) => last_error = Some(error),
+                Err(error) => return Err(error),
             }
 
-            if let Some(scrollbar) = Self::ax_scrollbar_for_direction(current, direction)? {
-                match Self::ax_set_scrollbar_delta(scrollbar, direction, amount) {
+            if let Some(scrollbar) = current.related(scrollbar_attribute)? {
+                match Self::ax_set_scrollbar_delta(scrollbar.raw(), direction, amount) {
                     Ok(delta) => {
-                        unsafe {
-                            CFRelease(scrollbar);
-                            CFRelease(current);
-                        }
                         return Ok(format!(
                         "route=background_ax_scrollbar; ancestor_depth={depth}; delta={delta:.3}"
-                    ));
+                    ))
                     }
-                    Err(error) => last_error = Some(error),
+                    Err(error) if unsupported_route(&error) => last_error = Some(error),
+                    Err(error) => return Err(error),
                 }
-                unsafe { CFRelease(scrollbar) };
             }
-
-            let parent = ax_copy_attribute(current, "AXParent")?;
-            unsafe { CFRelease(current) };
-            let Some(parent) = parent else {
+            if depth == MAX_ANCESTOR_DEPTH {
+                break;
+            }
+            let Some(parent) = current.related("AXParent")? else {
                 break;
             };
             current = parent;
@@ -1600,17 +1776,6 @@ impl MacNativeBackend {
             capability: "background_scroll".into(),
             detail: "no Accessibility scroll container was found".into(),
         }))
-    }
-
-    fn ax_scrollbar_for_direction(
-        element: CFTypeRef,
-        direction: ScrollDirection,
-    ) -> Result<Option<CFTypeRef>, ComputerError> {
-        let attribute = match direction {
-            ScrollDirection::Up | ScrollDirection::Down => "AXVerticalScrollBar",
-            ScrollDirection::Left | ScrollDirection::Right => "AXHorizontalScrollBar",
-        };
-        ax_copy_attribute(element, attribute)
     }
 
     fn ax_set_scrollbar_delta(
@@ -1728,19 +1893,26 @@ impl MacNativeBackend {
     fn execute_background(
         &mut self,
         session: &ComputerSessionId,
-        target: &WindowId,
+        target: &WindowRecord,
         action: &ComputerAction,
-    ) -> Result<ComputerActionResult, ComputerError> {
-        let target = self.background_window(target)?;
+        expected: Option<&MacElementRecord>,
+    ) -> Result<ComputerExecutionVerification, ComputerError> {
+        if let ComputerAction::DeliverFiles { files, destination } = action {
+            return self.deliver_files(session, target, files, destination);
+        }
         if let ComputerAction::FocusWindow { window_id } = action {
             let detail = self.focus_window(window_id)?;
-            return Ok(ComputerActionResult {
-                status: ActionStatus::Performed,
-                observation: None,
-                backend_detail: Some(format!(
-                    "backend=mac-native; route=takeover_focus; {detail}"
-                )),
-            });
+            return Ok(pixel_execution_verification(format!(
+                "backend=mac-native; route=takeover_focus; {detail}"
+            )));
+        }
+        if let ComputerAction::Drag {
+            from,
+            to,
+            button: MouseButton::Left,
+        } = action
+        {
+            return self.background_range_drag(session, target, from, to);
         }
         if matches!(
             action,
@@ -1751,14 +1923,16 @@ impl MacNativeBackend {
                 | ComputerAction::KeyUp { .. }
                 | ComputerAction::HoldKey { .. }
         ) {
-            return self.execute_application(session, &Self::application_identity(&target), action);
+            let result =
+                self.execute_application(session, &Self::application_identity(target), action)?;
+            return Ok(pixel_execution_verification(
+                result.backend_detail.unwrap_or_default(),
+            ));
         }
-        let detail = self.background_pointer_action(session, &target, action)?;
-        Ok(ComputerActionResult {
-            status: ActionStatus::Performed,
-            observation: None,
-            backend_detail: Some(format!("backend=mac-native; {detail}")),
-        })
+        let detail = self.background_pointer_action(session, target, action, expected)?;
+        Ok(pixel_execution_verification(format!(
+            "backend=mac-native; {detail}"
+        )))
     }
 
     /// Bind a semantic element to the least invasive pixel action that can be
@@ -1769,9 +1943,15 @@ impl MacNativeBackend {
         &self,
         session: &ComputerSessionId,
         action: &SemanticAction,
-    ) -> Option<(WindowId, ComputerAction, PixelTarget)> {
+    ) -> Option<(ComputerAction, PixelTarget)> {
         let state = self.semantic.get(session)?;
         let record = state.current.get(action.element_id())?;
+        if !record.semantic.enabled
+            || record.password
+            || !semantic_pixel_target_allowed(action, record.semantic.capabilities.editable)
+        {
+            return None;
+        }
         let bounds = record.semantic.bounds.clone()?;
         if bounds.extent.width <= 0.0 || bounds.extent.height <= 0.0 {
             return None;
@@ -1781,7 +1961,7 @@ impl MacNativeBackend {
             x: bounds.point.x + bounds.extent.width / 2.0,
             y: bounds.point.y + bounds.extent.height / 2.0,
         };
-        let window_id = record.window_id.clone();
+        let window_id = record.window.id.clone();
         let pixel_action = match action {
             SemanticAction::Focus { .. }
             | SemanticAction::Invoke { .. }
@@ -1800,12 +1980,12 @@ impl MacNativeBackend {
         };
         let pixel_target = PixelTarget {
             element_id: action.element_id().clone(),
-            window_id: window_id.clone(),
+            window_id,
             bounds,
             center,
             generation: state.generation,
         };
-        Some((window_id, pixel_action, pixel_target))
+        Some((pixel_action, pixel_target))
     }
 
     async fn execute_takeover_fallback(
@@ -1813,8 +1993,15 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         target: &WindowId,
         action: &ComputerAction,
+        semantic_binding: Option<(&PixelTarget, &MacElementRecord)>,
     ) -> Result<String, ComputerError> {
+        self.validate_takeover_frames(session, action)?;
         let focus_detail = self.focus_window(target)?;
+        if let Some((binding, record)) = semantic_binding {
+            // Activation can rearrange or replace the contents. The old
+            // center must still hit the same control after it completes.
+            self.validate_pixel_hit(session, binding, record)?;
+        }
         let result = self.execute(session, action).await?;
         Ok(format!(
             "route=takeover_fallback; focus={focus_detail}; {}",
@@ -1824,39 +2011,52 @@ impl MacNativeBackend {
         ))
     }
 
+    fn validate_pixel_hit(
+        &self,
+        session: &ComputerSessionId,
+        binding: &PixelTarget,
+        record: &MacElementRecord,
+    ) -> Result<(), ComputerError> {
+        let target = ax_target_record(enumerate_window_records()?, &binding.window_id)?;
+        let (point, _) = self.coordinate(session, &binding.center)?;
+        self.background_element_at(&target, point, Some(record))?;
+        Ok(())
+    }
+
     async fn execute_preferred_pixel_fallback(
         &mut self,
         session: &ComputerSessionId,
-        target: &WindowId,
+        binding: &PixelTarget,
         action: &ComputerAction,
         mode: ComputerExecutionMode,
-    ) -> Result<(String, bool), ComputerError> {
-        if mode == ComputerExecutionMode::BackgroundPreferred {
-            match self.execute_background(session, target, action) {
-                Ok(result) => Ok((
-                    result
-                        .backend_detail
-                        .unwrap_or_else(|| "route=background_pixel".into()),
-                    false,
-                )),
-                Err(background_error) => {
-                    let takeover_detail = self
-                        .execute_takeover_fallback(session, target, action)
-                        .await?;
-                    Ok((
-                        format!(
-                            "route=takeover_fallback; background_error={background_error}; {takeover_detail}"
-                        ),
-                        true,
-                    ))
+    ) -> Result<String, ComputerError> {
+        let record = self
+            .semantic
+            .get(session)
+            .filter(|state| state.generation == binding.generation)
+            .and_then(|state| state.current.get(&binding.element_id))
+            .filter(|record| record.window.id == binding.window_id)
+            .cloned()
+            .ok_or_else(|| {
+                ComputerError::StaleElement("AX observation changed before pixel fallback".into())
+            })?;
+        let target = &binding.window_id;
+        if mode.allows_background() {
+            let window = self.background_window(target, action)?;
+            match self.execute_background(session, &window, action, Some(&record)) {
+                Ok(result) => {
+                    return Ok(result
+                        .detail
+                        .unwrap_or_else(|| "route=background_pixel".into()))
                 }
+                Err(error) if !can_take_over(mode, &error) => return Err(error),
+                Err(_) => {}
             }
         } else {
-            let detail = self
-                .execute_takeover_fallback(session, target, action)
-                .await?;
-            Ok((detail, true))
+            self.validate_pixel_hit(session, binding, &record)?;
         }
+        self.execute_takeover_fallback(session, target, action, Some((binding, &record)))
+            .await
     }
 
     fn execute_application(
@@ -1961,11 +2161,7 @@ impl MacNativeBackend {
             .into_iter()
             .find(|window| &window.id == window_id)
             .ok_or_else(|| ComputerError::InvalidWindow(format!("window {window_id} is gone")))?;
-        if unsafe { AXIsProcessTrusted() } == 0 {
-            return Err(ComputerError::AccessDenied(
-                "macOS Accessibility permission is required to activate a window; enable the sidecar in System Settings > Privacy & Security > Accessibility".into(),
-            ));
-        }
+        ensure_ax_trusted()?;
         let application = unsafe { AXUIElementCreateApplication(target.process_id as i32) };
         if application.is_null() {
             return Err(ComputerError::AccessDenied(
@@ -1993,7 +2189,13 @@ impl MacNativeBackend {
             CFRelease(attribute);
             CFRelease(application);
         }
-        if result != 0 {
+        if result == AX_ERROR_CANNOT_COMPLETE {
+            return Err(ax_mutation_error(
+                "AXUIElementSetAttributeValue(AXFrontmost)",
+                result,
+            ));
+        }
+        if result != AX_ERROR_SUCCESS {
             return Err(ComputerError::AccessDenied(format!(
                 "AXUIElementSetAttributeValue(AXFrontmost) failed with AX error {result}"
             )));
@@ -2002,7 +2204,7 @@ impl MacNativeBackend {
             if enumerate_window_records()?
                 .into_iter()
                 .find(|window| window.active)
-                .is_some_and(|window| window.process_id == target.process_id)
+                .is_some_and(|window| window.id == target.id)
             {
                 return Ok(format!(
                     "window_id={window_id}; process_id={}; foreground_confirmed=true",
@@ -2449,6 +2651,184 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strict_background_refuses_unscoped_input_activation_and_global_shortcuts() {
+        let window = WindowId::new("w");
+        let key = ComputerAction::KeyPress {
+            key: "a".into(),
+            target: None,
+        };
+        let unscoped = ComputerExecutionRequest::pixel(key.clone(), None).background_only();
+        assert!(validate_background_request(&unscoped).is_err());
+        assert!(validate_background_request(
+            &ComputerExecutionRequest::pixel(key, Some(window.clone())).background_only()
+        )
+        .is_ok());
+        for action in [
+            ComputerAction::FocusWindow {
+                window_id: window.clone(),
+            },
+            ComputerAction::Hotkey {
+                keys: vec!["Cmd".into(), "Tab".into()],
+                target: Some(window.clone()),
+            },
+            ComputerAction::KeyDown {
+                key: "a".into(),
+                target: Some(window.clone()),
+            },
+        ] {
+            let request = ComputerExecutionRequest::pixel(action, Some(window.clone()));
+            assert!(validate_background_request(&request).is_ok());
+            assert!(validate_background_request(&request.background_only()).is_err());
+        }
+    }
+
+    #[test]
+    fn takeover_is_limited_to_a_definitively_unsupported_background_route() {
+        let unsupported = ax_error("AXPress", AX_ERROR_ACTION_UNSUPPORTED);
+        assert!(can_take_over(
+            ComputerExecutionMode::BackgroundPreferred,
+            &unsupported
+        ));
+        assert!(!can_take_over(
+            ComputerExecutionMode::BackgroundOnly,
+            &unsupported
+        ));
+        for error in [
+            ComputerError::InvalidCoordinate("moved".into()),
+            ComputerError::StaleDisplay("changed".into()),
+            ComputerError::AccessDenied("denied".into()),
+            ComputerError::TargetUnavailable("closed".into()),
+            ComputerError::Backend("OUTCOME_UNKNOWN: partial delivery".into()),
+            ax_error("AXPress", -25204),
+        ] {
+            assert!(!can_take_over(
+                ComputerExecutionMode::BackgroundPreferred,
+                &error
+            ));
+        }
+        let verification = pixel_execution_verification("posted");
+        assert!(!verification.verified);
+        assert!(verification.kind.is_none());
+    }
+
+    fn observed_state() -> (MacSemanticSessionState, ElementId) {
+        (
+            MacSemanticSessionState {
+                nonce: 1,
+                generation: 7,
+                observed_window: Some(WindowId::new("test")),
+                ..Default::default()
+            },
+            ElementId::new("ax-0000000000000001-7-0"),
+        )
+    }
+
+    #[test]
+    fn ax_write_timeout_invalidates_tokens_without_readback_or_retry() {
+        for operation in [
+            "AXUIElementPerformAction(AXPress)",
+            "AXUIElementSetAttributeValue(AXValue)",
+        ] {
+            let (mut state, id) = observed_state();
+            let action = if operation.contains("Press") {
+                SemanticAction::Invoke {
+                    element_id: id.clone(),
+                }
+            } else {
+                SemanticAction::SetValue {
+                    element_id: id.clone(),
+                    value: "text".into(),
+                }
+            };
+            let error = ax_mutation_error(operation, AX_ERROR_CANNOT_COMPLETE);
+            assert_eq!(
+                execution_outcome_from_error(&error),
+                ComputerExecutionOutcome::OutcomeUnknown
+            );
+            assert!(!can_take_over(
+                ComputerExecutionMode::BackgroundPreferred,
+                &error
+            ));
+            let (status, verification) = state
+                .finish_dispatch(&action, Err(error), || {
+                    panic!("a timed-out mutation must not be treated as confirmed")
+                })
+                .unwrap();
+            assert_eq!(status, SemanticActionStatus::OutcomeUnknown);
+            assert!(!verification.verified);
+            assert!(!semantic_status_allows_pixel_fallback(status));
+            assert_eq!(state.generation, 8);
+            assert!(state.observed_window.is_none());
+            assert_eq!(
+                ax_element_status(&state, &id),
+                Some(SemanticActionStatus::StaleElement)
+            );
+        }
+    }
+
+    #[test]
+    fn ax_refusal_preserves_generation_but_post_dispatch_read_failure_invalidates_it() {
+        let (mut state, element_id) = observed_state();
+        let action = SemanticAction::Focus { element_id };
+        let unsupported = ax_mutation_error("AXFocused", AX_ERROR_ATTRIBUTE_UNSUPPORTED);
+        let error = state
+            .finish_dispatch(&action, Err(unsupported), || {
+                panic!("refused mutation must not trigger verification")
+            })
+            .unwrap_err();
+        assert!(unsupported_route(&error));
+        assert_eq!(state.generation, 7);
+        assert!(state.observed_window.is_some());
+        let read_error = ax_error("AXFocused", AX_ERROR_CANNOT_COMPLETE);
+        assert_eq!(
+            execution_outcome_from_error(&read_error),
+            ComputerExecutionOutcome::BackendError
+        );
+        let (status, _) = state
+            .finish_dispatch(&action, Ok(()), || Err(read_error))
+            .unwrap();
+        assert_eq!(status, SemanticActionStatus::OutcomeUnknown);
+        assert_eq!(state.generation, 8);
+        assert!(state.observed_window.is_none());
+    }
+
+    #[test]
+    fn successful_ax_press_never_claims_verification_or_attempts_readback() {
+        let (mut state, element_id) = observed_state();
+        let action = SemanticAction::Invoke { element_id };
+        let (status, verification) = state
+            .finish_dispatch(&action, Ok(()), || {
+                panic!("the invoked element may have disappeared")
+            })
+            .unwrap();
+        assert_eq!(status, SemanticActionStatus::Performed);
+        assert!(!verification.verified);
+        assert_eq!(state.generation, 8);
+    }
+
+    #[test]
+    fn semantic_text_and_focus_cannot_be_converted_to_an_unrelated_press() {
+        let element_id = ElementId::new("test");
+        let focus = SemanticAction::Focus {
+            element_id: element_id.clone(),
+        };
+        assert!(!semantic_pixel_target_allowed(&focus, false));
+        let text = |size| SemanticAction::SetValue {
+            element_id: element_id.clone(),
+            value: "a".repeat(size),
+        };
+        assert!(!semantic_pixel_target_allowed(&text(1), false));
+        assert!(semantic_pixel_target_allowed(
+            &text(MAX_SEMANTIC_TEXT_BYTES),
+            true
+        ));
+        assert!(!semantic_pixel_target_allowed(
+            &text(MAX_SEMANTIC_TEXT_BYTES + 1),
+            true
+        ));
+    }
+
+    #[test]
     fn mac_key_mapping_covers_modifiers_and_navigation() {
         assert_eq!(key_code("cmd"), Some(55));
         assert_eq!(modifier_flag("cmd"), 0x0010_0000);
@@ -2678,14 +3058,8 @@ impl ComputerBackend for MacNativeBackend {
             app_container: false,
             process_id: Some(std::process::id()),
         });
-        request_ax_trust_prompt();
-        // When the bundled Swift helper is available, it owns the Screen
-        // Recording TCC identity and opens the matching settings pane on the
-        // first capture. Keep the legacy prompt only for CoreGraphics-only
-        // deployments so users do not grant the wrong executable.
-        if swift_capture_helper_path().is_none() {
-            request_screen_capture_prompt();
-        }
+        // Health and window enumeration do not need an AX or screen recording
+        // prompt. Request access at the point of use, in the capturing process.
         if let Err(error) = self.refresh_topology() {
             self.initialized = false;
             self.self_security = None;
@@ -2702,6 +3076,7 @@ impl ComputerBackend for MacNativeBackend {
             self.release_pressed(&session);
         }
         self.frames.clear();
+        self.deliveries.clear();
         self.semantic.clear();
         self.virtual_cursor.clear();
         self.topology = None;
@@ -2730,6 +3105,7 @@ impl ComputerBackend for MacNativeBackend {
         vec![
             Capability { name: "display_enumeration", state: CapabilityState::Supported, detail: "CoreGraphics active display enumeration" },
             Capability { name: "window_enumeration", state: CapabilityState::Supported, detail: "CoreGraphics on-screen window metadata" },
+            Capability { name: "window_capture", state: CapabilityState::Supported, detail: "Independent capture of a single on-screen window, including when covered. Requires Screen Recording permission." },
             Capability { name: "screenshot", state: CapabilityState::Supported, detail: "ScreenCaptureKit helper display capture with CoreGraphics fallback; Screen Recording permission required" },
             Capability { name: "virtual_desktop_screenshot", state: CapabilityState::Supported, detail: "Per-display ScreenCaptureKit captures composited across active displays; Screen Recording permission required" },
             Capability { name: "pixel_input", state: CapabilityState::Supported, detail: "CoreGraphics CGEvent mouse and keyboard injection; Accessibility permission required" },
@@ -2816,6 +3192,16 @@ impl ComputerBackend for MacNativeBackend {
         self.capture_display_frame(session, screen)
     }
 
+    async fn capture_window_frame(
+        &mut self,
+        session: &ComputerSessionId,
+        window: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        self.ensure_initialized()?;
+        self.refresh_topology()?;
+        self.capture_native_window(session, window)
+    }
+
     async fn frame_metadata(
         &mut self,
         session: &ComputerSessionId,
@@ -2881,9 +3267,15 @@ impl ComputerBackend for MacNativeBackend {
     ) -> Result<ComputerActionResult, ComputerError> {
         self.ensure_initialized()?;
         self.refresh_topology()?;
+        self.validate_takeover_frames(session, action)?;
         let action_name = action_name(action);
         let detail = match action {
             ComputerAction::FocusWindow { window_id } => self.focus_window(window_id)?,
+            ComputerAction::DeliverFiles { .. } => {
+                return Err(ComputerError::InvalidAction(
+                    "File delivery requires strict background execution".into(),
+                ))
+            }
             ComputerAction::MovePointer { to } => {
                 let (point, detail) = self.coordinate(session, to)?;
                 self.send_mouse(K_CG_MOUSE_MOVED, point, MouseButton::Left)?;
@@ -3096,11 +3488,14 @@ impl ComputerBackend for MacNativeBackend {
         session: &ComputerSessionId,
         request: &ComputerExecutionRequest,
     ) -> Result<ComputerExecutionResult, ComputerError> {
+        validate_background_request(request)?;
+        request.validate_file_delivery()?;
         self.ensure_initialized()?;
+        self.refresh_topology()?;
         let started = Instant::now();
         let mut attempts = Vec::new();
         let mut final_outcome = ComputerExecutionOutcome::InvalidRequest;
-        let mut explanation = String::new();
+        let mut explanation: String;
         let mut security = None;
         let mut execution_verification = ComputerExecutionVerification::default();
         let mut generation_before = None;
@@ -3124,9 +3519,7 @@ impl ComputerBackend for MacNativeBackend {
                         explanation =
                             "application-scoped input cannot also carry a window target".into();
                     } else {
-                        let target = if request.execution_mode
-                            == ComputerExecutionMode::BackgroundPreferred
-                        {
+                        let target = if request.allows_background() {
                             self.application_window(target_application)?
                         } else {
                             self.target_application_window(target_application)?
@@ -3138,9 +3531,7 @@ impl ComputerBackend for MacNativeBackend {
                         match result {
                             Ok(_) => {
                                 final_outcome = ComputerExecutionOutcome::Performed;
-                                explanation = if request.execution_mode
-                                    == ComputerExecutionMode::BackgroundPreferred
-                                {
+                                explanation = if request.allows_background() {
                                     "application-scoped keyboard/text input succeeded without activating the target".into()
                                 } else {
                                     "application-scoped keyboard/text input succeeded".into()
@@ -3150,27 +3541,14 @@ impl ComputerBackend for MacNativeBackend {
                                     outcome: final_outcome,
                                     semantic_element_id: None,
                                     pixel_target: None,
-                                    verification: ComputerExecutionVerification {
-                                        kind: Some(
-                                            ComputerExecutionVerificationKind::WindowChanged,
-                                        ),
-                                        verified: true,
-                                        detail: Some(
-                                            if request.execution_mode
-                                                == ComputerExecutionMode::BackgroundPreferred
-                                            {
-                                                "keyboard/text event was posted to the target application PID without activation".into()
-                                            } else {
-                                                "keyboard event was posted to the target application PID".into()
-                                            },
-                                        ),
-                                        ..Default::default()
-                                    },
+                                    verification: pixel_execution_verification(
+                                        "keyboard/text event posted to the target PID",
+                                    ),
                                     generation_before: None,
                                     generation_after: None,
                                     timing_ms: pixel_attempt_ms,
-                                        detail: None,
-                                    });
+                                    detail: None,
+                                });
                             }
                             Err(error) => {
                                 let primary_detail = error.to_string();
@@ -3188,12 +3566,13 @@ impl ComputerBackend for MacNativeBackend {
                                     timing_ms: pixel_attempt_ms,
                                     detail: Some("route=background_pid_primary".into()),
                                 });
-                                if request.execution_mode
-                                    == ComputerExecutionMode::BackgroundPreferred
-                                {
+                                explanation = primary_detail.clone();
+                                if can_take_over(request.execution_mode, &error) {
                                     let fallback_started = Instant::now();
                                     match self
-                                        .execute_takeover_fallback(session, &target.id, action)
+                                        .execute_takeover_fallback(
+                                            session, &target.id, action, None,
+                                        )
                                         .await
                                     {
                                         Ok(detail) => {
@@ -3260,15 +3639,9 @@ impl ComputerBackend for MacNativeBackend {
                                 outcome: final_outcome,
                                 semantic_element_id: None,
                                 pixel_target: None,
-                                verification: ComputerExecutionVerification {
-                                    kind: Some(ComputerExecutionVerificationKind::WindowChanged),
-                                    verified: true,
-                                    detail: Some(
-                                        "keyboard event was posted through the global HID path"
-                                            .into(),
-                                    ),
-                                    ..Default::default()
-                                },
+                                verification: pixel_execution_verification(
+                                    "keyboard event posted through the global HID path",
+                                ),
                                 generation_before: None,
                                 generation_after: None,
                                 timing_ms: pixel_attempt_ms,
@@ -3287,16 +3660,15 @@ impl ComputerBackend for MacNativeBackend {
                     let target_id = target_window_id
                         .as_ref()
                         .expect("target_window_id was checked above");
-                    let target =
-                        if request.execution_mode == ComputerExecutionMode::BackgroundPreferred {
-                            self.background_window(target_id)?
-                        } else {
-                            self.target_window(Some(target_id))?
-                        };
+                    let target = if request.allows_background() {
+                        self.background_window(target_id, action)?
+                    } else {
+                        self.target_window(Some(target_id))?
+                    };
                     security = Some(self.security_decision(&target, "pixel_execution")?);
-                    if request.execution_mode == ComputerExecutionMode::BackgroundPreferred {
+                    if request.allows_background() {
                         let pixel_started = Instant::now();
-                        let result = self.execute_background(session, &target.id, action);
+                        let result = self.execute_background(session, &target, action, None);
                         pixel_attempt_ms = pixel_started.elapsed().as_millis();
                         match result {
                             Ok(result) => {
@@ -3306,15 +3678,12 @@ impl ComputerBackend for MacNativeBackend {
                                     ComputerAction::FocusWindow { .. }
                                 ) {
                                     "focus action used the explicit takeover path".into()
+                                } else if matches!(action, ComputerAction::DeliverFiles { .. }) {
+                                    "File copies dispatched. Check the receiving application before continuing.".into()
                                 } else {
                                     "background AX/PID action succeeded without activating or moving the real pointer".into()
                                 };
-                                let detail = result
-                                    .backend_detail
-                                    .clone()
-                                    .unwrap_or_else(|| "background route completed".into());
-                                execution_verification =
-                                    pixel_execution_verification(detail.clone());
+                                execution_verification = result;
                                 attempts.push(ComputerExecutionAttempt {
                                     method: pixel_execution_method(action),
                                     outcome: final_outcome,
@@ -3324,7 +3693,7 @@ impl ComputerBackend for MacNativeBackend {
                                     generation_before: None,
                                     generation_after: None,
                                     timing_ms: pixel_attempt_ms,
-                                    detail: Some(detail),
+                                    detail: execution_verification.detail.clone(),
                                 });
                             }
                             Err(error) => {
@@ -3343,55 +3712,60 @@ impl ComputerBackend for MacNativeBackend {
                                     timing_ms: pixel_attempt_ms,
                                     detail: Some("route=background_primary".into()),
                                 });
-                                let fallback_started = Instant::now();
-                                match self
-                                    .execute_takeover_fallback(session, &target.id, action)
-                                    .await
-                                {
-                                    Ok(detail) => {
-                                        final_outcome = ComputerExecutionOutcome::Performed;
-                                        fallback_used = true;
-                                        explanation = format!(
+                                explanation = primary_detail.clone();
+                                if can_take_over(request.execution_mode, &error) {
+                                    let fallback_started = Instant::now();
+                                    match self
+                                        .execute_takeover_fallback(
+                                            session, &target.id, action, None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(detail) => {
+                                            final_outcome = ComputerExecutionOutcome::Performed;
+                                            fallback_used = true;
+                                            explanation = format!(
                                             "background route failed ({primary_detail}); takeover fallback succeeded"
                                         );
-                                        execution_verification =
-                                            pixel_execution_verification(detail.clone());
-                                        attempts.push(ComputerExecutionAttempt {
-                                            method: pixel_execution_method(action),
-                                            outcome: final_outcome,
-                                            semantic_element_id: None,
-                                            pixel_target: None,
-                                            verification: execution_verification.clone(),
-                                            generation_before: None,
-                                            generation_after: None,
-                                            timing_ms: fallback_started.elapsed().as_millis(),
-                                            detail: Some(detail),
-                                        });
-                                    }
-                                    Err(fallback_error) => {
-                                        final_outcome =
-                                            execution_outcome_from_error(&fallback_error);
-                                        fallback_used = true;
-                                        explanation = format!(
+                                            execution_verification =
+                                                pixel_execution_verification(detail.clone());
+                                            attempts.push(ComputerExecutionAttempt {
+                                                method: pixel_execution_method(action),
+                                                outcome: final_outcome,
+                                                semantic_element_id: None,
+                                                pixel_target: None,
+                                                verification: execution_verification.clone(),
+                                                generation_before: None,
+                                                generation_after: None,
+                                                timing_ms: fallback_started.elapsed().as_millis(),
+                                                detail: Some(detail),
+                                            });
+                                        }
+                                        Err(fallback_error) => {
+                                            final_outcome =
+                                                execution_outcome_from_error(&fallback_error);
+                                            fallback_used = true;
+                                            explanation = format!(
                                             "background route failed ({primary_detail}); takeover fallback failed: {fallback_error}"
                                         );
-                                        attempts.push(ComputerExecutionAttempt {
-                                            method: pixel_execution_method(action),
-                                            outcome: final_outcome,
-                                            semantic_element_id: None,
-                                            pixel_target: None,
-                                            verification: pixel_execution_verification(
-                                                fallback_error.to_string(),
-                                            ),
-                                            generation_before: None,
-                                            generation_after: None,
-                                            timing_ms: fallback_started.elapsed().as_millis(),
-                                            detail: Some("route=takeover_fallback".into()),
-                                        });
+                                            attempts.push(ComputerExecutionAttempt {
+                                                method: pixel_execution_method(action),
+                                                outcome: final_outcome,
+                                                semantic_element_id: None,
+                                                pixel_target: None,
+                                                verification: pixel_execution_verification(
+                                                    fallback_error.to_string(),
+                                                ),
+                                                generation_before: None,
+                                                generation_after: None,
+                                                timing_ms: fallback_started.elapsed().as_millis(),
+                                                detail: Some("route=takeover_fallback".into()),
+                                            });
+                                        }
                                     }
+                                    pixel_attempt_ms = pixel_attempt_ms
+                                        .saturating_add(fallback_started.elapsed().as_millis());
                                 }
-                                pixel_attempt_ms = pixel_attempt_ms
-                                    .saturating_add(fallback_started.elapsed().as_millis());
                             }
                         }
                     } else {
@@ -3486,6 +3860,7 @@ impl ComputerBackend for MacNativeBackend {
                         final_outcome = execution_outcome_from_semantic(semantic.status);
                         execution_verification =
                             execution_verification_from_semantic(action, &semantic);
+                        security = semantic.security;
                         verification_ms = millis_from_micros(semantic.timing.verification_micros);
                         generation_before = semantic.observation_generation_before;
                         generation_after = semantic.observation_generation_after;
@@ -3504,30 +3879,30 @@ impl ComputerBackend for MacNativeBackend {
                             detail: semantic.verification.detail.clone(),
                         });
                         let fallback_decision_started = Instant::now();
-                        let can_fallback =
-                            fallback_allowed && semantic_status_allows_takeover(semantic.status);
+                        let can_fallback = fallback_allowed
+                            && semantic_status_allows_pixel_fallback(semantic.status);
                         fallback_decision_ms = fallback_decision_started.elapsed().as_millis();
                         if can_fallback {
-                            let (window_id, pixel_action, binding) =
+                            let (pixel_action, binding) =
                                 fallback_binding.expect("fallback_available was checked");
                             let fallback_started = Instant::now();
                             match self
                                 .execute_preferred_pixel_fallback(
                                     session,
-                                    &window_id,
+                                    &binding,
                                     &pixel_action,
                                     request.execution_mode,
                                 )
                                 .await
                             {
-                                Ok((detail, _used_takeover)) => {
+                                Ok(detail) => {
                                     final_outcome = ComputerExecutionOutcome::Performed;
                                     fallback_used = true;
                                     pixel_target = Some(binding);
                                     execution_verification =
                                         pixel_execution_verification(detail.clone());
                                     explanation = format!(
-                                        "semantic route returned {:?}; takeover pixel fallback succeeded",
+                                        "semantic route returned {:?}; pixel fallback succeeded",
                                         semantic.status
                                     );
                                     attempts.push(ComputerExecutionAttempt {
@@ -3546,7 +3921,7 @@ impl ComputerBackend for MacNativeBackend {
                                     fallback_used = true;
                                     final_outcome = execution_outcome_from_error(&fallback_error);
                                     explanation = format!(
-                                        "semantic route returned {:?}; takeover pixel fallback failed: {fallback_error}",
+                                        "semantic route returned {:?}; pixel fallback failed: {fallback_error}",
                                         semantic.status
                                     );
                                     attempts.push(ComputerExecutionAttempt {
@@ -3560,7 +3935,7 @@ impl ComputerBackend for MacNativeBackend {
                                         generation_before,
                                         generation_after,
                                         timing_ms: fallback_started.elapsed().as_millis(),
-                                        detail: Some("route=takeover_fallback".into()),
+                                        detail: Some("route=pixel_fallback".into()),
                                     });
                                 }
                             }
@@ -3591,26 +3966,26 @@ impl ComputerBackend for MacNativeBackend {
                             timing_ms: semantic_attempt_ms,
                             detail: Some(error.to_string()),
                         });
-                        if fallback_allowed {
-                            if let Some((window_id, pixel_action, binding)) = fallback_binding {
+                        if fallback_allowed && unsupported_route(&error) {
+                            if let Some((pixel_action, binding)) = fallback_binding {
                                 let fallback_started = Instant::now();
                                 match self
                                     .execute_preferred_pixel_fallback(
                                         session,
-                                        &window_id,
+                                        &binding,
                                         &pixel_action,
                                         request.execution_mode,
                                     )
                                     .await
                                 {
-                                    Ok((detail, _used_takeover)) => {
+                                    Ok(detail) => {
                                         final_outcome = ComputerExecutionOutcome::Performed;
                                         fallback_used = true;
                                         pixel_target = Some(binding);
                                         execution_verification =
                                             pixel_execution_verification(detail.clone());
                                         explanation = format!(
-                                        "semantic route failed ({error}); takeover pixel fallback succeeded"
+                                        "semantic route failed ({error}); pixel fallback succeeded"
                                     );
                                         attempts.push(ComputerExecutionAttempt {
                                             method: pixel_execution_method(&pixel_action),
@@ -3629,7 +4004,7 @@ impl ComputerBackend for MacNativeBackend {
                                         final_outcome =
                                             execution_outcome_from_error(&fallback_error);
                                         explanation = format!(
-                                        "semantic route failed ({error}); takeover pixel fallback failed: {fallback_error}"
+                                        "semantic route failed ({error}); pixel fallback failed: {fallback_error}"
                                     );
                                         attempts.push(ComputerExecutionAttempt {
                                             method: pixel_execution_method(&pixel_action),
@@ -3642,7 +4017,7 @@ impl ComputerBackend for MacNativeBackend {
                                             generation_before: None,
                                             generation_after: None,
                                             timing_ms: fallback_started.elapsed().as_millis(),
-                                            detail: Some("route=takeover_fallback".into()),
+                                            detail: Some("route=pixel_fallback".into()),
                                         });
                                     }
                                 }
@@ -3650,6 +4025,19 @@ impl ComputerBackend for MacNativeBackend {
                             }
                         }
                     }
+                }
+            }
+        }
+        // Raw AX pointer actions and semantic-to-pixel fallbacks bypass
+        // finish_dispatch. Don't keep tokens across uncertain delivery.
+        if final_outcome == ComputerExecutionOutcome::OutcomeUnknown && generation_after.is_none() {
+            if let Some(state) = self.semantic.get_mut(session) {
+                generation_before = Some(state.generation);
+                state.invalidate();
+                generation_after = Some(state.generation);
+                if let Some(attempt) = attempts.last_mut() {
+                    attempt.generation_before = generation_before;
+                    attempt.generation_after = generation_after;
                 }
             }
         }
@@ -3691,6 +4079,7 @@ impl ComputerBackend for MacNativeBackend {
     async fn close_session(&mut self, session: &ComputerSessionId) -> Result<(), ComputerError> {
         self.release_pressed(session);
         self.frames.remove(session);
+        self.deliveries.remove(session);
         self.semantic.remove(session);
         self.virtual_cursor_clear(session);
         Ok(())
@@ -3713,13 +4102,21 @@ fn ax_attribute(name: &str) -> Result<CFStringRef, ComputerError> {
 
 fn ax_error(operation: &str, code: i32) -> ComputerError {
     match code {
+        AX_ERROR_ACTION_UNSUPPORTED | AX_ERROR_ATTRIBUTE_UNSUPPORTED => {
+            ComputerError::Unsupported {
+                capability: "accessibility_action".into(),
+                detail: format!("{operation} is unsupported by this element"),
+            }
+        }
         -25211 => ComputerError::AccessDenied(format!(
             "{operation} failed with kAXErrorAPIDisabled; grant Accessibility permission"
         )),
-        -25202 => ComputerError::TargetUnavailable(format!(
-            "{operation} failed with kAXErrorInvalidUIElement"
-        )),
-        -25204 => ComputerError::Backend(format!("{operation} failed with kAXErrorCannotComplete")),
+        -25202 => {
+            ComputerError::StaleElement(format!("{operation} failed with kAXErrorInvalidUIElement"))
+        }
+        AX_ERROR_CANNOT_COMPLETE => {
+            ComputerError::Backend(format!("{operation} failed with kAXErrorCannotComplete"))
+        }
         _ => ComputerError::Backend(format!("{operation} failed with AX error {code}")),
     }
 }
@@ -3740,56 +4137,6 @@ fn ax_copy_attribute(
             error,
         )),
     }
-}
-
-fn ax_copy_children(element: CFTypeRef) -> Result<Vec<(usize, CFTypeRef)>, ComputerError> {
-    let Some(children) = ax_copy_attribute(element, "AXChildren")? else {
-        return Ok(Vec::new());
-    };
-    let is_array = unsafe { CFGetTypeID(children) == CFArrayGetTypeID() };
-    if !is_array {
-        unsafe { CFRelease(children) };
-        return Ok(Vec::new());
-    }
-    let count = unsafe { CFArrayGetCount(children) }.max(0) as usize;
-    let mut result = Vec::with_capacity(count);
-    for index in 0..count {
-        let child = unsafe { CFArrayGetValueAtIndex(children, index as CFIndex) };
-        if !child.is_null() {
-            let child = unsafe { CFRetain(child) };
-            result.push((index, child));
-        }
-    }
-    unsafe { CFRelease(children) };
-    Ok(result)
-}
-
-fn ax_copy_windows(application: CFTypeRef) -> Result<Vec<(usize, CFTypeRef)>, ComputerError> {
-    ax_copy_array_attribute(application, "AXWindows")
-}
-
-fn ax_copy_array_attribute(
-    element: CFTypeRef,
-    attribute_name: &str,
-) -> Result<Vec<(usize, CFTypeRef)>, ComputerError> {
-    let Some(array) = ax_copy_attribute(element, attribute_name)? else {
-        return Ok(Vec::new());
-    };
-    let is_array = unsafe { CFGetTypeID(array) == CFArrayGetTypeID() };
-    if !is_array {
-        unsafe { CFRelease(array) };
-        return Ok(Vec::new());
-    }
-    let count = unsafe { CFArrayGetCount(array) }.max(0) as usize;
-    let mut result = Vec::with_capacity(count);
-    for index in 0..count {
-        let item = unsafe { CFArrayGetValueAtIndex(array, index as CFIndex) };
-        if !item.is_null() {
-            result.push((index, unsafe { CFRetain(item) }));
-        }
-    }
-    unsafe { CFRelease(array) };
-    Ok(result)
 }
 
 fn ax_copy_action_names(element: CFTypeRef) -> Result<HashSet<String>, ComputerError> {
@@ -3828,6 +4175,19 @@ fn ax_attribute_settable(element: CFTypeRef, attribute_name: &str) -> bool {
     result == AX_ERROR_SUCCESS && settable != 0
 }
 
+// AXUIElement.h documents that an action can take effect even when the
+// application did not reply before the timeout (e.g. a modal callback).
+// Only a write can cause an ambiguous dispatch; a failed read stays an error.
+fn ax_mutation_error(operation: &str, code: i32) -> ComputerError {
+    if code == AX_ERROR_CANNOT_COMPLETE {
+        ComputerError::Backend(format!(
+            "OUTCOME_UNKNOWN: {operation} returned kAXErrorCannotComplete; observe again before retrying"
+        ))
+    } else {
+        ax_error(operation, code)
+    }
+}
+
 fn ax_perform_action(element: CFTypeRef, action_name: &str) -> Result<(), ComputerError> {
     let action = ax_attribute(action_name)?;
     let result = unsafe { AXUIElementPerformAction(element, action) };
@@ -3835,7 +4195,7 @@ fn ax_perform_action(element: CFTypeRef, action_name: &str) -> Result<(), Comput
     if result == AX_ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(ax_error(
+        Err(ax_mutation_error(
             &format!("AXUIElementPerformAction({action_name})"),
             result,
         ))
@@ -3853,7 +4213,7 @@ fn ax_set_attribute(
     if result == AX_ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(ax_error(
+        Err(ax_mutation_error(
             &format!("AXUIElementSetAttributeValue({attribute_name})"),
             result,
         ))
@@ -3928,73 +4288,10 @@ fn ax_size_value(value: CFTypeRef) -> Option<CGSize> {
         .then_some(size)
 }
 
-fn ax_element_for_path(
-    process_id: u32,
-    window_index: usize,
-    child_path: &[usize],
-) -> Result<CFTypeRef, ComputerError> {
-    let application = unsafe { AXUIElementCreateApplication(process_id as i32) };
-    if application.is_null() {
-        return Err(ComputerError::AccessDenied(
-            "AXUIElementCreateApplication returned null".into(),
-        ));
-    }
-    let windows = match ax_copy_windows(application) {
-        Ok(windows) => windows,
-        Err(error) => {
-            unsafe { CFRelease(application) };
-            return Err(error);
-        }
-    };
-    let Some(window_position) = windows.iter().position(|(index, _)| *index == window_index) else {
-        for (_, window) in windows {
-            unsafe { CFRelease(window) };
-        }
-        unsafe { CFRelease(application) };
-        return Err(ComputerError::StaleElement(
-            "AX window path is no longer present".into(),
-        ));
-    };
-    let mut current = windows[window_position].1;
-    for (position, (_, window)) in windows.into_iter().enumerate() {
-        if position != window_position {
-            unsafe { CFRelease(window) };
-        }
-    }
-    unsafe { CFRelease(application) };
-    for child_index in child_path {
-        let children = match ax_copy_children(current) {
-            Ok(children) => children,
-            Err(error) => {
-                unsafe { CFRelease(current) };
-                return Err(error);
-            }
-        };
-        let Some(next_position) = children.iter().position(|(index, _)| index == child_index)
-        else {
-            unsafe { CFRelease(current) };
-            return Err(ComputerError::StaleElement(
-                "AX child path is no longer present".into(),
-            ));
-        };
-        let next = children[next_position].1;
-        for (position, (_, child)) in children.into_iter().enumerate() {
-            if position != next_position {
-                unsafe { CFRelease(child) };
-            }
-        }
-        unsafe { CFRelease(current) };
-        current = next;
-    }
-    Ok(current)
-}
-
 struct AxWalkState<'a> {
     nonce: u64,
     generation: u64,
-    window_id: &'a WindowId,
-    process_id: u32,
-    window_index: usize,
+    window: &'a Arc<AxWindow>,
     limits: SemanticObservationLimits,
     elements: &'a mut Vec<alice_computer_use_core::ComputerElement>,
     current: &'a mut HashMap<ElementId, MacElementRecord>,
@@ -4003,23 +4300,18 @@ struct AxWalkState<'a> {
 }
 
 fn walk_ax_tree(
-    element: CFTypeRef,
-    child_path: &[usize],
+    element: &AxElement,
     parent_id: Option<&ElementId>,
     depth: u32,
     state: &mut AxWalkState<'_>,
-) -> Option<ElementId> {
-    if state.elements.len() >= state.limits.max_elements as usize {
-        state.truncated = true;
-        return None;
-    }
+) -> ElementId {
     let ordinal = state.elements.len();
     let id = ElementId::new(format!(
         "ax-{:016x}-{}-{ordinal}",
         state.nonce, state.generation
     ));
     let property_started = Instant::now();
-    let (semantic, password) = ax_read_element(element, id.clone(), parent_id.cloned());
+    let (semantic, password) = ax_read_element(element.raw(), id.clone(), parent_id.cloned());
     state.property_micros = state
         .property_micros
         .saturating_add(property_started.elapsed().as_micros());
@@ -4028,53 +4320,34 @@ fn walk_ax_tree(
         id.clone(),
         MacElementRecord {
             semantic,
-            process_id: state.process_id,
-            window_index: state.window_index,
-            child_path: child_path.to_vec(),
-            window_id: state.window_id.clone(),
+            window: Arc::clone(state.window),
+            element: element.clone(),
             password,
         },
     );
 
     let mut child_ids = Vec::new();
-    if depth >= state.limits.max_depth {
-        match ax_copy_children(element) {
-            Ok(children) => {
-                state.truncated |= !children.is_empty();
-                for (_, child) in children {
-                    unsafe { CFRelease(child) };
+    match ax_children(element, state.limits, depth, state.elements.len()) {
+        Ok(Some(children)) => {
+            for child in children.iter() {
+                if depth >= state.limits.max_depth
+                    || state.elements.len() >= state.limits.max_elements as usize
+                {
+                    state.truncated = true;
+                    break;
                 }
-            }
-            Err(_) => {
-                state.truncated = true;
+                let Ok(child) = child else {
+                    state.truncated = true;
+                    continue;
+                };
+                child_ids.push(walk_ax_tree(&child, Some(&id), depth + 1, state));
             }
         }
-    } else {
-        match ax_copy_children(element) {
-            Ok(children) => {
-                for (child_index, child) in children {
-                    if state.elements.len() >= state.limits.max_elements as usize {
-                        state.truncated = true;
-                        unsafe { CFRelease(child) };
-                        continue;
-                    }
-                    let mut path = child_path.to_vec();
-                    path.push(child_index);
-                    if let Some(child_id) =
-                        walk_ax_tree(child, &path, Some(&id), depth.saturating_add(1), state)
-                    {
-                        child_ids.push(child_id);
-                    }
-                    unsafe { CFRelease(child) };
-                }
-            }
-            Err(_) => state.truncated = true,
-        }
+        Ok(None) => {}
+        Err(_) => state.truncated = true,
     }
-    if let Some(current) = state.elements.get_mut(ordinal) {
-        current.child_ids = child_ids;
-    }
-    Some(id)
+    state.elements[ordinal].child_ids = child_ids;
+    id
 }
 
 fn ax_read_element(
@@ -4084,9 +4357,9 @@ fn ax_read_element(
 ) -> (alice_computer_use_core::ComputerElement, bool) {
     let role = ax_attribute_string(element, "AXRole").unwrap_or_else(|| "AXUnknown".into());
     let subrole = ax_attribute_string(element, "AXSubrole");
-    let title = ax_attribute_string(element, "AXTitle");
-    let description = ax_attribute_string(element, "AXDescription");
-    let value = ax_attribute_string(element, "AXValue");
+    let name = ax_attribute_string(element, "AXTitle")
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| ax_attribute_string(element, "AXDescription"));
     let password = role == "AXSecureTextField"
         || subrole
             .as_deref()
@@ -4104,26 +4377,37 @@ fn ax_read_element(
         frame_id: None,
     });
     let actions = ax_copy_action_names(element).unwrap_or_default();
-    let range_value = ax_attribute_number(element, "AXValue");
-    let range_minimum = ax_attribute_number(element, "AXMinValue");
-    let range_maximum = ax_attribute_number(element, "AXMaxValue");
-    let focusable = ax_attribute_settable(element, "AXFocused")
-        || matches!(
-            role.as_str(),
-            "AXButton"
-                | "AXCheckBox"
-                | "AXRadioButton"
-                | "AXTextField"
-                | "AXTextArea"
-                | "AXComboBox"
-                | "AXSlider"
-        );
+    // AXValue can require a cross-process call for each read. Decode the
+    // same reply for text, ranges and toggles, never querying secure fields.
+    let (value_summary, range_value, toggle_value) = if password {
+        (None, None, None)
+    } else if let Ok(Some(value)) = ax_copy_attribute(element, "AXValue") {
+        let summary = ax_string_value(value).as_deref().map(bounded_text);
+        let number = ax_number_value(value);
+        let toggle = ax_bool_value(value);
+        unsafe { CFRelease(value) };
+        (summary, number, toggle)
+    } else {
+        (None, None, None)
+    };
+    let range_minimum = range_value.and_then(|_| ax_attribute_number(element, "AXMinValue"));
+    let range_maximum = range_value.and_then(|_| ax_attribute_number(element, "AXMaxValue"));
+    let focusable = matches!(
+        role.as_str(),
+        "AXButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXTextField"
+            | "AXTextArea"
+            | "AXComboBox"
+            | "AXSlider"
+    ) || ax_attribute_settable(element, "AXFocused");
     let editable = !password
-        && ax_attribute_settable(element, "AXValue")
         && matches!(
             role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox" | "AXSearchField"
-        );
+            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+        )
+        && ax_attribute_settable(element, "AXValue");
     let toggleable = matches!(role.as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch")
         || (selected.is_some() && actions.contains("AXPress"));
     let selectable = selected.is_some() || actions.contains("AXPick");
@@ -4136,18 +4420,10 @@ fn ax_read_element(
     let scrollable = matches!(role.as_str(), "AXScrollArea" | "AXScrollBar")
         || ax_attribute_exists(element, "AXVerticalScrollBar")
         || ax_attribute_exists(element, "AXHorizontalScrollBar");
-    let value_summary = if password {
-        None
-    } else {
-        value.as_deref().map(bounded_text)
-    };
     let text_summary = if password {
         None
     } else {
-        title
-            .as_deref()
-            .or(description.as_deref())
-            .map(bounded_text)
+        name.as_deref().map(bounded_text)
     };
     let semantic = alice_computer_use_core::ComputerElement {
         id,
@@ -4155,8 +4431,8 @@ fn ax_read_element(
         child_ids: Vec::new(),
         role: role.clone(),
         control_type: subrole.unwrap_or_else(|| role.clone()),
-        name: title.or(description),
-        automation_id: None,
+        name,
+        automation_id: ax_attribute_string(element, "AXIdentifier"),
         class_name: Some(role.clone()),
         value_summary,
         text_summary,
@@ -4165,13 +4441,7 @@ fn ax_read_element(
         focused,
         focusable,
         offscreen: false,
-        toggle_state: selected.or_else(|| {
-            if semantic_role_for_toggle(&role) {
-                ax_attribute_bool(element, "AXValue")
-            } else {
-                None
-            }
-        }),
+        toggle_state: selected.or(toggle_value.filter(|_| semantic_role_for_toggle(&role))),
         selected,
         expanded,
         range_value,
@@ -4279,41 +4549,6 @@ fn ax_rect_attribute(element: CFTypeRef) -> Option<Rect> {
         }
         _ => None,
     }
-}
-
-fn find_ax_window(
-    application: CFTypeRef,
-    target: &WindowRecord,
-) -> Result<(usize, CFTypeRef), ComputerError> {
-    let windows = ax_copy_windows(application)?;
-    let mut selected = None;
-    let mut selected_score = 0u8;
-    for (index, window) in &windows {
-        let title = ax_attribute_string(*window, "AXTitle");
-        let geometry = ax_rect_attribute(*window);
-        let title_match =
-            !target.title.is_empty() && title.as_deref().is_some_and(|value| value == target.title);
-        let geometry_match = geometry.is_some_and(|rect| rect_close(rect, target.bounds, 2.0));
-        let score = (title_match as u8) * 4 + (geometry_match as u8) * 3;
-        if score > selected_score {
-            selected = Some((*index, *window));
-            selected_score = score;
-        }
-    }
-    let Some(selected) = selected else {
-        for (_, window) in windows {
-            unsafe { CFRelease(window) };
-        }
-        return Err(ComputerError::TargetUnavailable(
-            "AXWindows did not contain the selected CoreGraphics window".into(),
-        ));
-    };
-    for (_, window) in windows {
-        if window != selected.1 {
-            unsafe { CFRelease(window) };
-        }
-    }
-    Ok(selected)
 }
 
 fn rect_close(left: Rect, right: Rect, tolerance: f64) -> bool {
@@ -4500,10 +4735,14 @@ fn ax_number(value: f64) -> Result<CFTypeRef, ComputerError> {
     }
 }
 
+fn ax_toggle_state(element: CFTypeRef) -> Option<bool> {
+    ax_attribute_bool(element, "AXSelected").or_else(|| ax_attribute_bool(element, "AXValue"))
+}
+
 fn verify_ax_action(
     element: CFTypeRef,
     action: &SemanticAction,
-    before: &alice_computer_use_core::ComputerElement,
+    toggle_before: Option<bool>,
 ) -> Result<SemanticActionVerification, ComputerError> {
     let mut verification = SemanticActionVerification::default();
     match action {
@@ -4512,20 +4751,16 @@ fn verify_ax_action(
             verification.focused = focused;
             verification.verified = focused == Some(true);
         }
-        SemanticAction::Invoke { .. } => {
-            verification.verified = true;
-        }
+        SemanticAction::Invoke { .. } => unreachable!("AXPress has no generic readback"),
         SemanticAction::SetValue { value, .. } => {
             let observed = ax_attribute_string(element, "AXValue");
             verification.observed_value = observed.clone();
             verification.verified = observed.as_deref() == Some(value.as_str());
         }
         SemanticAction::Toggle { .. } => {
-            let observed = ax_attribute_bool(element, "AXSelected")
-                .or_else(|| ax_attribute_bool(element, "AXValue"));
+            let observed = ax_toggle_state(element);
             verification.toggled = observed;
-            verification.state_changed = before
-                .toggle_state
+            verification.state_changed = toggle_before
                 .zip(observed)
                 .map(|(left, right)| left != right);
             verification.verified = verification.state_changed == Some(true);
@@ -4599,6 +4834,27 @@ struct WindowRecord {
     active: bool,
 }
 
+fn window_bounds(dictionary: CFDictionaryRef) -> Option<Rect> {
+    let value = dictionary_value(dictionary, "kCGWindowBounds")?;
+    let mut rect = CGRect::default();
+    if unsafe { CGRectMakeWithDictionaryRepresentation(value as CFDictionaryRef, &mut rect) } == 0
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+    {
+        return None;
+    }
+    Some(Rect {
+        origin: Point {
+            x: rect.origin.x,
+            y: rect.origin.y,
+        },
+        size: Size {
+            width: rect.size.width,
+            height: rect.size.height,
+        },
+    })
+}
+
 fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
     let windows = unsafe {
         CGWindowListCopyWindowInfo(
@@ -4635,19 +4891,9 @@ fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
         if process_id <= 0 || layer != 0 || !onscreen {
             continue;
         }
-        let Some(bounds_value) = dictionary_value(dictionary, "kCGWindowBounds") else {
+        let Some(bounds) = window_bounds(dictionary) else {
             continue;
         };
-        let mut rect = CGRect::default();
-        if unsafe {
-            CGRectMakeWithDictionaryRepresentation(bounds_value as CFDictionaryRef, &mut rect)
-        } == 0
-        {
-            continue;
-        }
-        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
-            continue;
-        }
         let title = dictionary_string(dictionary, "kCGWindowName").unwrap_or_default();
         let owner_name =
             dictionary_string(dictionary, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".into());
@@ -4656,16 +4902,7 @@ fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
             title,
             owner_name,
             process_id: process_id as u32,
-            bounds: Rect {
-                origin: Point {
-                    x: rect.origin.x,
-                    y: rect.origin.y,
-                },
-                size: Size {
-                    width: rect.size.width,
-                    height: rect.size.height,
-                },
-            },
+            bounds,
             active: false,
         });
     }
@@ -4800,53 +5037,51 @@ fn cf_string(value: CFTypeRef) -> Option<String> {
     })
 }
 
-unsafe fn image_to_bgra(image: CGImageRef) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+unsafe fn image_to_bgra(image: CGImageRef) -> Result<NativeCapture, ComputerError> {
     let width = CGImageGetWidth(image);
     let height = CGImageGetHeight(image);
-    let source_stride = CGImageGetBytesPerRow(image);
-    let provider = CGImageGetDataProvider(image);
-    if width == 0 || height == 0 || provider.is_null() || source_stride < width.saturating_mul(4) {
+    let length = width.saturating_mul(height).saturating_mul(4);
+    if length == 0 || length > FRAME_STORE_MAX_BYTES {
         return Err(ComputerError::Backend(
-            "macOS display image has invalid pixel data".into(),
+            "invalid macOS image dimensions".into(),
         ));
     }
-    let data = CGDataProviderCopyData(provider);
-    if data.is_null() {
-        return Err(ComputerError::AccessDenied(
-            "display pixel data is unavailable; grant Screen Recording permission".into(),
-        ));
-    }
-    let length = CFDataGetLength(data);
-    let pointer = CFDataGetBytePtr(data);
-    if pointer.is_null() || length < (source_stride.saturating_mul(height)) as isize {
-        CFRelease(data);
+    // A CGImage's backing store can use a display color profile, row padding
+    // and different alpha/channel layouts. Render directly into packed sRGB
+    // BGRA instead of assuming the provider bytes have the desired format.
+    const BGRA: u32 = 0x2000 | 2; // 32Little | PremultipliedFirst
+    let mut pixels = vec![0u8; length];
+    let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if space.is_null() {
         return Err(ComputerError::Backend(
-            "macOS display image pixel buffer is truncated".into(),
+            "sRGB color space unavailable".into(),
         ));
     }
-    let bitmap_info = CGImageGetBitmapInfo(image);
-    let byte_order = bitmap_info & 0x7000;
-    let mut bgra = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
-    for y in 0..height {
-        let source = std::slice::from_raw_parts(pointer.add(y * source_stride), source_stride);
-        let destination = &mut bgra[y * width * 4..(y + 1) * width * 4];
-        for x in 0..width {
-            let pixel = &source[x * 4..x * 4 + 4];
-            let out = &mut destination[x * 4..x * 4 + 4];
-            if byte_order == 0x2000 {
-                out.copy_from_slice(&[pixel[3], pixel[2], pixel[1], pixel[0]]);
-            } else {
-                out.copy_from_slice(pixel);
-            }
-        }
+    let context = CGBitmapContextCreate(
+        pixels.as_mut_ptr().cast(),
+        width,
+        height,
+        8,
+        width * 4,
+        space,
+        BGRA,
+    );
+    CGColorSpaceRelease(space);
+    if context.is_null() {
+        return Err(ComputerError::Backend(
+            "cannot create macOS capture bitmap".into(),
+        ));
     }
-    CFRelease(data);
-    Ok((
-        bgra,
-        width as u32,
-        height as u32,
-        width.saturating_mul(4) as u32,
-    ))
+    let bounds = CGRect {
+        origin: CGPoint::default(),
+        size: CGSize {
+            width: width as f64,
+            height: height as f64,
+        },
+    };
+    CGContextDrawImage(context, bounds, image);
+    CGContextRelease(context);
+    Ok((pixels, width as u32, height as u32, (width * 4) as u32))
 }
 
 fn capture_native_display_core(display_id: u32) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
@@ -5094,7 +5329,7 @@ fn encode_bgra_png(
     }
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for row in bgra.chunks(stride as usize).take(height as usize) {
-        for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
+        for pixel in row[..width as usize * 4].chunks_exact(4) {
             rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
     }
@@ -5200,6 +5435,62 @@ fn mouse_event_types(button: MouseButton) -> (u32, u32) {
     }
 }
 
+fn validate_frame_point(
+    coordinate: &Coordinate,
+    frame: &CaptureFrameMetadata,
+) -> Result<(), ComputerError> {
+    let Point { x, y } = coordinate.point;
+    if coordinate
+        .display_id
+        .as_ref()
+        .is_some_and(|id| id != &frame.display_id)
+        || coordinate.extent.width != f64::from(frame.width)
+        || coordinate.extent.height != f64::from(frame.height)
+        || !(0.0..f64::from(frame.width)).contains(&x)
+        || !(0.0..f64::from(frame.height)).contains(&y)
+    {
+        return Err(ComputerError::InvalidCoordinate(
+            "screenshot point, display or dimensions do not match the captured frame".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_background_request(request: &ComputerExecutionRequest) -> Result<(), ComputerError> {
+    if request.execution_mode != ComputerExecutionMode::BackgroundOnly {
+        return Ok(());
+    }
+    if let ComputerExecutionIntent::Pixel {
+        action,
+        target_window_id,
+        target_application,
+    } = &request.intent
+    {
+        if (target_window_id.is_none() && target_application.is_none())
+            || !action.is_background_candidate()
+        {
+            return Err(ComputerError::Unsupported {
+                capability: "background_only".into(),
+                detail: "action requires a scoped target and a background provider".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unsupported_route(error: &ComputerError) -> bool {
+    matches!(
+        error,
+        ComputerError::Unsupported { .. } | ComputerError::CapabilityGap { .. }
+    )
+}
+
+// Errors after a partial dispatch, stale geometry and permission failures
+// must never cause a second input via the foreground path.
+fn can_take_over(mode: ComputerExecutionMode, error: &ComputerError) -> bool {
+    mode == ComputerExecutionMode::BackgroundPreferred && unsupported_route(error)
+}
+
 fn is_global_keyboard_action(action: &ComputerAction) -> bool {
     matches!(
         action,
@@ -5217,6 +5508,7 @@ fn is_global_keyboard_action(action: &ComputerAction) -> bool {
 
 fn action_name(action: &ComputerAction) -> &'static str {
     match action {
+        ComputerAction::DeliverFiles { .. } => "deliver_files",
         ComputerAction::FocusWindow { .. } => "focus_window",
         ComputerAction::MovePointer { .. } => "move_pointer",
         ComputerAction::Click { .. } => "click",
@@ -5266,9 +5558,8 @@ fn millis_from_micros(micros: u128) -> u128 {
 }
 
 fn pixel_execution_verification(detail: impl Into<String>) -> ComputerExecutionVerification {
+    // A delivered event does not tell us whether the app changed state.
     ComputerExecutionVerification {
-        kind: Some(ComputerExecutionVerificationKind::WindowChanged),
-        verified: true,
         detail: Some(detail.into()),
         ..Default::default()
     }
@@ -5291,7 +5582,19 @@ fn semantic_verification_kind(action: &SemanticAction) -> ComputerExecutionVerif
     }
 }
 
-fn semantic_status_allows_takeover(status: SemanticActionStatus) -> bool {
+fn semantic_pixel_target_allowed(action: &SemanticAction, editable: bool) -> bool {
+    // A synthetic click to focus a button would invoke it. Similarly, an
+    // unsupported text write must not become a click on a non-text control.
+    match action {
+        SemanticAction::Focus { .. } => editable,
+        SemanticAction::SetValue { value, .. } => {
+            editable && value.len() <= MAX_SEMANTIC_TEXT_BYTES
+        }
+        _ => true,
+    }
+}
+
+fn semantic_status_allows_pixel_fallback(status: SemanticActionStatus) -> bool {
     matches!(
         status,
         SemanticActionStatus::Unsupported
@@ -5336,7 +5639,7 @@ fn execution_verification_from_semantic(
         }
     };
     ComputerExecutionVerification {
-        kind: Some(kind),
+        kind: (!matches!(action, SemanticAction::Invoke { .. })).then_some(kind),
         verified: result.verification.verified,
         detail: result.verification.detail.clone(),
         state_changed: result.verification.state_changed,
@@ -5352,7 +5655,13 @@ fn execution_verification_from_semantic(
 
 fn execution_outcome_from_error(error: &ComputerError) -> ComputerExecutionOutcome {
     match error {
+        ComputerError::Backend(detail) if detail.starts_with("OUTCOME_UNKNOWN:") => {
+            ComputerExecutionOutcome::OutcomeUnknown
+        }
         ComputerError::InvalidAction(_) => ComputerExecutionOutcome::InvalidRequest,
+        ComputerError::StaleElement(_) => ComputerExecutionOutcome::StaleElement,
+        ComputerError::UnknownElement(_) => ComputerExecutionOutcome::UnknownElement,
+        ComputerError::TargetUnavailable(_) => ComputerExecutionOutcome::TargetUnavailable,
         ComputerError::InvalidWindow(_) | ComputerError::UnknownDisplay(_) => {
             ComputerExecutionOutcome::InvalidTarget
         }
@@ -5488,25 +5797,13 @@ impl MacNativeBackend {
     ) -> Result<SemanticObservation, ComputerError> {
         self.ensure_initialized()?;
         ensure_ax_trusted()?;
-        let window = enumerate_window_records()?
-            .into_iter()
-            .find(|window| &window.id == window_id)
-            .ok_or_else(|| ComputerError::InvalidWindow(format!("window {window_id} is gone")))?;
-        let application = unsafe { AXUIElementCreateApplication(window.process_id as i32) };
-        if application.is_null() {
-            return Err(ComputerError::AccessDenied(
-                "AXUIElementCreateApplication returned null".into(),
-            ));
-        }
-        let (window_index, ax_window) = match find_ax_window(application, &window) {
-            Ok(value) => value,
-            Err(error) => {
-                unsafe { CFRelease(application) };
-                return Err(error);
-            }
-        };
-        unsafe { CFRelease(application) };
-
+        let started = Instant::now();
+        let window = ax_target_record(enumerate_window_records()?, window_id)?;
+        let ax_window = Arc::new(AxWindow {
+            id: window_id.clone(),
+            element: find_ax_window(&window)?,
+        });
+        let init_micros = started.elapsed().as_micros();
         let limits = limits.bounded();
         let (nonce, generation) = {
             let state = self.semantic.entry(session.clone()).or_default();
@@ -5516,7 +5813,6 @@ impl MacNativeBackend {
             state.generation = state.generation.saturating_add(1);
             (state.nonce, state.generation)
         };
-        let started = Instant::now();
         let tree_started = Instant::now();
         let mut elements = Vec::new();
         let mut current = HashMap::new();
@@ -5524,27 +5820,15 @@ impl MacNativeBackend {
             let mut walk = AxWalkState {
                 nonce,
                 generation,
-                window_id,
-                process_id: window.process_id,
-                window_index,
+                window: &ax_window,
                 limits,
                 elements: &mut elements,
                 current: &mut current,
                 property_micros: 0,
                 truncated: false,
             };
-            let root_element_id = walk_ax_tree(ax_window, &[], None, 0, &mut walk);
+            let root_element_id = walk_ax_tree(&ax_window.element, None, 0, &mut walk);
             (root_element_id, walk.truncated, walk.property_micros)
-        };
-        unsafe { CFRelease(ax_window) };
-        let Some(root_element_id) = root_element_id else {
-            let state = self.semantic.entry(session.clone()).or_default();
-            state.current.clear();
-            state.snapshot.clear();
-            state.observed_window = None;
-            return Err(ComputerError::Backend(
-                "AX window did not expose a readable accessibility element".into(),
-            ));
         };
         let tree_walk_micros = tree_started.elapsed().as_micros();
         let total_micros = started.elapsed().as_micros();
@@ -5555,7 +5839,7 @@ impl MacNativeBackend {
             max_depth: limits.max_depth,
             max_elements: limits.max_elements,
             truncated,
-            uia_init_micros: tree_walk_micros,
+            uia_init_micros: init_micros,
             tree_walk_micros,
             property_read_micros,
             serialization_micros: None,
@@ -5564,7 +5848,6 @@ impl MacNativeBackend {
         };
         let state = self.semantic.entry(session.clone()).or_default();
         state.current = current;
-        state.snapshot = elements.clone();
         state.observed_window = Some(window_id.clone());
         Ok(SemanticObservation {
             session_id: session.clone(),
@@ -5584,7 +5867,9 @@ impl MacNativeBackend {
             ComputerError::UnknownElement(format!("element is not known for session {session}"))
         })?;
         match ax_element_status(state, element_id) {
-            None => Ok(()),
+            // A current token says only when the object was observed. The
+            // provider may have replaced it without another observation.
+            None => state.current[element_id].resolve().map(|_| ()),
             Some(SemanticActionStatus::StaleElement) => Err(ComputerError::StaleElement(
                 "element belongs to an older AX observation generation".into(),
             )),
@@ -5612,7 +5897,7 @@ impl MacNativeBackend {
                 ),
             });
         };
-        Ok(record.window_id.clone())
+        Ok(record.window.id.clone())
     }
 
     fn semantic_action_ax(
@@ -5702,7 +5987,7 @@ impl MacNativeBackend {
                     timing_from_started(started),
                 ));
             }
-            if value.len() > 16 * 1024 {
+            if value.len() > MAX_SEMANTIC_TEXT_BYTES {
                 return Ok(mac_semantic_action_result(
                     action,
                     SemanticActionStatus::InvalidValue,
@@ -5741,64 +6026,71 @@ impl MacNativeBackend {
             }
         }
 
-        let element =
-            ax_element_for_path(record.process_id, record.window_index, &record.child_path)?;
+        let resolve_started = Instant::now();
+        let target = match record.resolve() {
+            Ok((target, true)) => target,
+            Ok((_, false)) => {
+                return Ok(mac_semantic_action_result(
+                    action,
+                    SemanticActionStatus::Disabled,
+                    Some(generation),
+                    None,
+                    SemanticActionVerification {
+                        detail: Some("AX element is no longer enabled".into()),
+                        ..Default::default()
+                    },
+                    timing_from_started(started),
+                ));
+            }
+            Err(error @ (ComputerError::StaleElement(_) | ComputerError::TargetUnavailable(_))) => {
+                let status = if matches!(error, ComputerError::StaleElement(_)) {
+                    SemanticActionStatus::StaleElement
+                } else {
+                    SemanticActionStatus::ElementUnavailable
+                };
+                return Ok(mac_semantic_action_result(
+                    action,
+                    status,
+                    Some(generation),
+                    None,
+                    SemanticActionVerification {
+                        detail: Some(error.to_string()),
+                        ..Default::default()
+                    },
+                    timing_from_started(started),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        // Resolve security before dispatch: closing a window can be the
+        // intended effect of a press and must not turn it into a retry.
+        let security = self.security_decision(&target, "semantic_action")?;
+        let element = record.element.raw();
+        let toggle_before = if matches!(action, SemanticAction::Toggle { .. }) {
+            ax_toggle_state(element)
+        } else {
+            None
+        };
+        let element_resolve_micros = resolve_started.elapsed().as_micros();
         let dispatch_started = Instant::now();
         let dispatch = dispatch_ax_action(element, action);
-        unsafe { CFRelease(element) };
-        dispatch?;
         let action_micros = dispatch_started.elapsed().as_micros();
-        thread::sleep(Duration::from_millis(10));
-        let element =
-            ax_element_for_path(record.process_id, record.window_index, &record.child_path)?;
         let verification_started = Instant::now();
-        let verification = verify_ax_action(element, action, &record.semantic)?;
-        unsafe { CFRelease(element) };
+        let state = self
+            .semantic
+            .get_mut(session)
+            .expect("semantic state exists");
+        let (status, verification) = state.finish_dispatch(action, dispatch, || {
+            thread::sleep(Duration::from_millis(10));
+            if !record.element.belongs_to(&record.window.element)? {
+                return Err(ComputerError::StaleElement(
+                    "AX control left its observed window during dispatch".into(),
+                ));
+            }
+            verify_ax_action(element, action, toggle_before)
+        })?;
         let verification_micros = verification_started.elapsed().as_micros();
-        let verified = verification.verified;
-        let status = if verified {
-            SemanticActionStatus::Performed
-        } else {
-            SemanticActionStatus::VerificationFailed
-        };
-        let next_generation = if status == SemanticActionStatus::Performed
-            && !matches!(action, SemanticAction::Focus { .. })
-        {
-            let state = self
-                .semantic
-                .get_mut(session)
-                .expect("semantic state exists");
-            state.generation = state.generation.saturating_add(1);
-            state.current.clear();
-            state.snapshot.clear();
-            state.observed_window = None;
-            Some(state.generation)
-        } else {
-            if status == SemanticActionStatus::Performed {
-                if let Some(state) = self.semantic.get_mut(session) {
-                    for record in state.current.values_mut() {
-                        record.semantic.focused = record.semantic.id == element_id;
-                    }
-                    for element in &mut state.snapshot {
-                        element.focused = element.id == element_id;
-                    }
-                }
-            }
-            Some(generation)
-        };
-        let mut verification = verification;
-        verification.detail.get_or_insert_with(|| {
-            if verified {
-                "AX action completed and post-action state was verified".into()
-            } else {
-                "AX action completed but post-action state could not be verified".into()
-            }
-        });
-        let security = enumerate_window_records()?
-            .into_iter()
-            .find(|window| window.id == record.window_id)
-            .map(|window| self.security_decision(&window, "semantic_action"))
-            .transpose()?;
+        let next_generation = Some(state.generation);
         let mut result = mac_semantic_action_result_with_timing(
             action,
             status,
@@ -5806,13 +6098,14 @@ impl MacNativeBackend {
             next_generation,
             verification,
             SemanticActionTiming {
+                element_resolve_micros,
                 action_micros,
                 verification_micros,
                 total_micros: started.elapsed().as_micros(),
                 ..Default::default()
             },
         );
-        result.security = security;
+        result.security = Some(security);
         Ok(result)
     }
 
@@ -5852,9 +6145,9 @@ impl MacNativeBackend {
                 capability: "semantic_observation".into(),
                 detail: "AX observation did not produce a session state".into(),
             })?;
-        let elements = state.snapshot.clone();
+        let elements = &state.current;
         let any = |predicate: fn(&alice_computer_use_core::ComputerElement) -> bool| {
-            elements.iter().any(predicate)
+            elements.values().any(|record| predicate(&record.semantic))
         };
         let action = |supported: bool, name: &str| {
             if supported {
@@ -5940,7 +6233,7 @@ impl MacNativeBackend {
             input: CapabilityInputProfile {
                 pointer: CapabilityAssessment::supported(
                     CapabilitySource::Probed,
-                    "CoreGraphics CGEvent pointer input; Accessibility permission required",
+                    "Accessibility permission required. Background right-click needs AXShowMenu. A two-point left drag can adjust a horizontal or vertical writable AXSlider or move an AXScrollBar thumb onto its page track. Other drag-and-drop requires foreground input.",
                 ),
                 keyboard: CapabilityAssessment::supported(
                     CapabilitySource::Probed,

@@ -1166,7 +1166,24 @@ pub enum ComputerExecutionStrategy {
 pub enum ComputerExecutionMode {
     #[default]
     BackgroundPreferred,
+    /// Refuse actions requiring activation, a global input event or a real
+    /// pointer. A backend without a background provider must reject this mode.
+    BackgroundOnly,
     TakeoverOnly,
+}
+
+impl ComputerExecutionMode {
+    pub fn allows_background(self) -> bool {
+        matches!(self, Self::BackgroundPreferred | Self::BackgroundOnly)
+    }
+
+    /// Whether the platform's native backend routes this mode to an
+    /// application-scoped provider. Windows keeps its default foreground
+    /// behavior unless the caller explicitly opts into strict background.
+    pub fn uses_native_background(self) -> bool {
+        (cfg!(target_os = "macos") && self.allows_background())
+            || (cfg!(windows) && self == Self::BackgroundOnly)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1206,6 +1223,38 @@ pub struct ComputerExecutionRequest {
 }
 
 impl ComputerExecutionRequest {
+    /// File delivery has no foreground, inferred-target, or fallback route.
+    pub fn validate_file_delivery(&self) -> Result<(), ComputerError> {
+        if let ComputerExecutionIntent::Pixel {
+            action: ComputerAction::DeliverFiles { files, destination },
+            target_window_id,
+            target_application,
+        } = &self.intent
+        {
+            if self.execution_mode != ComputerExecutionMode::BackgroundOnly
+                || self.fallback_policy != ComputerFallbackPolicy::Deny
+                || self.strategy == ComputerExecutionStrategy::SemanticOnly
+                || target_application.is_some()
+                || !target_window_id
+                    .as_ref()
+                    .is_some_and(|w| !w.as_str().trim().is_empty())
+                || !(1..=32).contains(&files.len())
+                || files.iter().any(|s| {
+                    s.len() > 4096
+                        || !std::path::Path::new(s).is_absolute()
+                        || s.chars().any(char::is_control)
+                })
+                || matches!(destination, FileDestination::DropAt(p) if !p.x.is_finite()
+                    || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0)
+            {
+                return Err(ComputerError::InvalidAction(
+                    "File delivery requires a window, background_only, no fallback and 1–32 absolute paths".into()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn semantic(action: SemanticAction) -> Self {
         Self {
             intent: ComputerExecutionIntent::Semantic(action),
@@ -1251,6 +1300,10 @@ impl ComputerExecutionRequest {
         self
     }
 
+    pub fn background_only(self) -> Self {
+        self.with_execution_mode(ComputerExecutionMode::BackgroundOnly)
+    }
+
     pub fn with_execution_mode(mut self, mode: ComputerExecutionMode) -> Self {
         self.execution_mode = mode;
         self
@@ -1262,7 +1315,7 @@ impl ComputerExecutionRequest {
     }
 
     pub fn allows_background(&self) -> bool {
-        self.execution_mode == ComputerExecutionMode::BackgroundPreferred
+        self.execution_mode.allows_background()
     }
 
     pub fn target_application(&self) -> Option<&ApplicationIdentity> {
@@ -1328,6 +1381,7 @@ pub enum ComputerExecutionOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputerExecutionVerificationKind {
+    FileDropAccepted,
     SemanticStateChanged,
     Focused,
     ValueEquals,
@@ -1449,7 +1503,20 @@ pub enum ComputerPointerAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FileDestination {
+    /// Open copies in the application owning the observed window.
+    OpenDocuments,
+    /// Deliver to an opted-in view, measured from the whole window's top
+    /// left in macOS points or Windows physical pixels.
+    DropAt(Point),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ComputerAction {
+    DeliverFiles {
+        files: Vec<String>,
+        destination: FileDestination,
+    },
     Click {
         at: Coordinate,
     },
@@ -1533,6 +1600,63 @@ pub enum ComputerAction {
         action: ComputerPointerAction,
         modifiers: Vec<String>,
     },
+}
+
+impl ComputerAction {
+    /// Input with an HWND-scoped provider. Text replacement is a semantic
+    /// SetValue request, never a synthesized sequence of keystrokes.
+    pub fn is_windows_background_candidate(&self) -> bool {
+        matches!(
+            self,
+            Self::MovePointer { .. }
+                | Self::DeliverFiles { .. }
+                | Self::Click { .. }
+                | Self::Scroll { .. }
+                | Self::Drag {
+                    button: MouseButton::Left,
+                    ..
+                }
+        )
+    }
+
+    /// The subset with a scoped provider in the current native runtimes.
+    /// Standalone key-down/up cannot promise scoped cleanup on interruption.
+    pub fn is_background_candidate(&self) -> bool {
+        matches!(
+            self,
+            Self::MovePointer { .. }
+                | Self::DeliverFiles { .. }
+                | Self::Click { .. }
+                | Self::DoubleClick { .. }
+                | Self::RightClick { .. }
+                | Self::Drag {
+                    button: MouseButton::Left,
+                    ..
+                }
+                | Self::Scroll { .. }
+                | Self::TypeText { .. }
+                | Self::KeyPress { .. }
+                | Self::Hotkey { .. }
+                | Self::HoldKey { .. }
+        ) && !self.is_desktop_shortcut()
+    }
+
+    /// Shortcuts that the adapter routes through the desktop instead of
+    /// sending them to the currently bound application.
+    pub fn is_desktop_shortcut(&self) -> bool {
+        let Self::Hotkey { keys, .. } = self else {
+            return false;
+        };
+        let has = |names: &[&str]| {
+            keys.iter().any(|key| {
+                names
+                    .iter()
+                    .any(|name| key.trim().eq_ignore_ascii_case(name))
+            })
+        };
+        (has(&["meta", "cmd", "command", "win", "windows"]) && has(&["tab", "space", "w", "q"]))
+            || (has(&["alt", "option"]) && has(&["tab"]))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1684,6 +1808,20 @@ mod tests {
             .remove("execution_mode");
         let decoded: ComputerExecutionRequest = serde_json::from_value(legacy).unwrap();
         assert!(decoded.allows_background());
+        let strict = decoded.clone().background_only();
+        assert!(strict.allows_background());
+        assert_eq!(
+            serde_json::to_value(&strict).unwrap()["execution_mode"],
+            "background_only"
+        );
+        assert_eq!(
+            serde_json::from_value::<ComputerExecutionRequest>(
+                serde_json::to_value(&strict).unwrap()
+            )
+            .unwrap(),
+            strict
+        );
+        assert!(!decoded.clone().takeover_only().allows_background());
         assert_eq!(
             decoded.takeover_only().execution_mode,
             ComputerExecutionMode::TakeoverOnly

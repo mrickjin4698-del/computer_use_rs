@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser transfers</title>
+<style>
+  label, .covered { display: inline-block; position: relative; }
+  .covered::after { content: ""; position: absolute; inset: 0; background: gray; }
+  iframe { width: 180px; height: 45px; }
+</style>
+<p id="status">Transfers ready</p>
+<label role="button" aria-label="File picker">
+  <input id="single" type="file" aria-label="Single file">
+</label>
+<div id="panel"></div>
+<input type="file" aria-label="Directory" webkitdirectory>
+<input type="file" aria-label="Disabled file" disabled>
+<input type="file" aria-label="Hidden file" hidden>
+<span class="covered"><input type="file" aria-label="Covered file"></span>
+<p>
+  <a download href="/redirect-download">Redirect payload</a>
+  <a href="/payload">Plain link</a>
+  <a download href="http://127.0.0.1:1/payload">Other origin</a>
+  <a download href="data:text/plain,hello">Inline data</a>
+</p>
+<iframe srcdoc="<a href='/payload' download>Child payload</a><div ondrop='event.preventDefault()'>Child drop</div>"></iframe>
+<div id="drop" ondragover="event.preventDefault()" ondrop="receive(event)">Drop here</div>
+<div aria-dropeffect="copy" id="ignore">Refuse drop</div>
+<div ondrop="unexpected(event)" ondragover="event.preventDefault()" id="replace">Replace drop</div>
+<div ondrop="unexpected(event)" id="move">Moving drop</div>
+<div ondrop="unexpected(event)" id="none">No copy</div>
+<div ondrop="unexpected(event)" ondragover="event.preventDefault()" id="changed">Changed handler</div>
+<div ondrop="unexpected(event)" ondragover="event.preventDefault()" id="child" aria-label="Changed child">
+  <span style="display:block">Inner</span>
+</div>
+<div ondrop="unexpected(event)" aria-label="Disabled child">
+  <span style="display:block" aria-disabled="true">Disabled</span>
+</div>
+<div aria-disabled="true" ondrop="unexpected(event)">Disabled drop</div>
+<div hidden ondrop="unexpected(event)">Hidden drop</div>
+<div style="position:relative"><div ondrop="unexpected(event)">Covered drop</div><div style="position:absolute;inset:0"></div></div>
+<div id="drop-shadow"></div>
+<p id="feedback"></p>
+<p id="unexpected"></p>
+<script>
+  const panel = document.querySelector("#panel").attachShadow({mode: "open"});
+  panel.innerHTML = `
+    <input type="file" aria-label="Multiple files" multiple>
+    <a download="proposed-name.txt" href="/payload?token=download-canary">Save payload</a>`;
+  const statusLine = document.querySelector("#status");
+  const feedback = document.querySelector("#feedback");
+  let stayedHidden = document.hidden;
+  document.addEventListener("visibilitychange", () => { stayedHidden = false; });
+  const shadow = document.querySelector("#drop-shadow").attachShadow({mode: "open"});
+  shadow.innerHTML = '<div aria-dropeffect="copy">Shadow drop</div>';
+  const shadowZone = shadow.querySelector("div");
+  shadowZone.addEventListener("dragover", event => event.preventDefault());
+  shadowZone.addEventListener("drop", receive);
+  let enters = 0, drops = 0;
+  document.querySelector("#replace").addEventListener("dragenter", event => {
+    if (!event.isTrusted) return;
+    event.target.replaceWith(event.target.cloneNode(true));
+    feedback.textContent = "Replaced on enter";
+  });
+  document.querySelector("#ignore").addEventListener("dragover", event => {
+    if (event.isTrusted) feedback.textContent = "Declined on over";
+  });
+  document.querySelector("#ignore").addEventListener("drop", unexpected);
+  document.querySelector("#none").addEventListener("dragover", event => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "none";
+    feedback.textContent = "Rejected copy";
+  });
+  document.querySelector("#changed").addEventListener("dragover", event => {
+    event.currentTarget.setAttribute("ondrop", "unexpected(event);");
+    feedback.textContent = "Changed on over";
+  });
+  document.querySelector("#child").addEventListener("dragenter", event => {
+    const span = event.currentTarget.querySelector("span");
+    span.replaceWith(span.cloneNode(true));
+    feedback.textContent = "Replaced inner";
+  }, {once: true});
+  document.querySelector("#move").addEventListener("dragover", event => {
+    event.preventDefault();
+    event.currentTarget.style.transform = "translateX(20px)";
+    feedback.textContent = "Moved on over";
+  });
+  function unexpected(event) {
+    event.preventDefault();
+    document.querySelector("#unexpected").textContent = "Unexpected drop";
+  }
+  for (const zone of [document.querySelector("#drop"), shadowZone]) {
+    zone.addEventListener("dragenter", event => {
+      if (event.isTrusted && event.dataTransfer.types.includes("Files")) enters++;
+    });
+  }
+  async function receive(event) {
+    event.preventDefault();
+    const files = Array.from(event.dataTransfer.files);
+    const expected = [["drop-canary.txt", "drop-private-content"], ["放入.txt", "拖放内容"]];
+    if (!stayedHidden || !document.hidden || !event.isTrusted || files.length !== ++drops || drops !== enters) return;
+    for (const [i, file] of files.entries()) {
+      if (file.name !== expected[i][0] || await file.text() !== expected[i][1]) return;
+    }
+    feedback.textContent = "Verified trusted drop " + drops;
+  }
+  function observe(input, expected, success) {
+    input.onchange = async event => {
+      if (!event.isTrusted || input.files.length !== expected.length) return;
+      for (const [index, file] of Array.from(input.files).entries()) {
+        const [name, content] = expected[index];
+        if (file.name !== name || await file.text() !== content) return;
+      }
+      statusLine.textContent = success;
+    };
+  }
+  const first = ["upload-canary.txt", "first-private-content"];
+  const second = ["附件.txt", "第二份内容"];
+  observe(document.querySelector("#single"), [first], "Verified single upload");
+  observe(panel.querySelector("input"), [first, second], "Verified multiple upload");
+  let clicks = 0;
+  panel.querySelector("a").onclick = event => {
+    if (event.isTrusted) statusLine.textContent = "Trusted download " + ++clicks;
+  };
+</script>

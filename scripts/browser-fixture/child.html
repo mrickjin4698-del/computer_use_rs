@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frame child</title>
+<section aria-label="Inner section">
+  <input aria-label="Child field" value="child-hidden-seed">
+  <button id="apply">Apply child</button>
+  <input type="password" aria-label="Child password">
+  <input type="file" aria-label="Child file">
+  <a download href="/payload">Child download</a>
+  <p id="status">Child ready</p>
+</section>
+<script>
+  const field = document.querySelector("input");
+  const notice = document.getElementById("status");
+  field.oninput = e => {
+    if (e.isTrusted && field.value === "Child-42") notice.textContent = "Child typed";
+    if (e.isTrusted && field.value === "嵌入") notice.textContent = "Child unicode";
+  };
+  field.onkeydown = e => {
+    if (e.isTrusted && e.key === "Enter") notice.textContent = "Child Enter";
+  };
+  document.getElementById("apply").onclick = e => {
+    if (e.isTrusted) notice.textContent = "Clicked inside";
+  };
+</script>

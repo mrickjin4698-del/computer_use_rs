@@ -273,6 +273,10 @@ pub fn action_kind(request: &ComputerExecutionRequest) -> String {
             ComputerAction::RightClick { .. } => "pixel.right_click",
             ComputerAction::MovePointer { .. } => "pixel.move_pointer",
             ComputerAction::Drag { .. } => "pixel.drag",
+            ComputerAction::DeliverFiles { destination, .. } => match destination {
+                alice_computer_use_core::FileDestination::OpenDocuments => "files.open",
+                alice_computer_use_core::FileDestination::DropAt(_) => "files.drop",
+            },
             ComputerAction::Scroll { .. } => "pixel.scroll",
             ComputerAction::TypeText { .. } => "pixel.type_text",
             ComputerAction::KeyPress { .. } => "pixel.key_press",

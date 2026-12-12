@@ -10,6 +10,7 @@ use alice_computer_use_core::{
     ElementId, FrameEncoding, FrameId, ProcessSecurityContext, ScreenId, Screenshot,
     SemanticAction, SemanticActionResult, SemanticObservationLimits, WindowId,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fmt,
@@ -98,6 +99,12 @@ pub struct CapabilityInfo {
 pub struct HealthResult {
     pub ready: bool,
     pub initialized: bool,
+    /// Backend support, independent of the user's current recording permission.
+    #[serde(default)]
+    pub window_capture_supported: bool,
+    /// Old sidecars that reject background_only must not advertise it.
+    #[serde(default)]
+    pub background_only_supported: bool,
     pub session_count: usize,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,15 +129,31 @@ pub struct SessionCleanupResult {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
     pub session_id: ComputerSessionId,
     pub screen_id: Option<ScreenId>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrameCaptureParams {
     pub session_id: ComputerSessionId,
     pub display_id: Option<ScreenId>,
+}
+
+// Separate method so older peers cannot ignore a window selector and capture a display.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFrameCaptureParams {
+    pub session_id: ComputerSessionId,
+    pub window_id: WindowId,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WindowFrameCaptureResult {
+    pub window_id: WindowId,
+    pub metadata: CaptureFrameMetadata,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -146,6 +169,16 @@ pub struct FrameEncodeParams {
     pub encoding: FrameEncoding,
 }
 
+/// Older servers ignore the additional flag. Older clients omit it and
+/// continue to receive the original numeric byte array.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FrameEncodeRequest {
+    #[serde(flatten)]
+    pub params: FrameEncodeParams,
+    #[serde(default)]
+    pub base64: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FrameCaptureResult {
     pub metadata: CaptureFrameMetadata,
@@ -153,11 +186,62 @@ pub struct FrameCaptureResult {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FrameEncodeResult {
+    #[serde(deserialize_with = "decode_frame_image")]
     pub screenshot: Screenshot,
     pub encoding: FrameEncoding,
     pub cache_hit: bool,
     pub encode_micros: u128,
     pub transport_bytes: usize,
+}
+
+fn decode_frame_image<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Screenshot, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytes {
+        Base64(String),
+        Legacy(Vec<u8>),
+    }
+    #[derive(Deserialize)]
+    struct Image {
+        metadata: alice_computer_use_core::ScreenshotMetadata,
+        bytes: Bytes,
+    }
+    let image = Image::deserialize(d)?;
+    let bytes = match image.bytes {
+        Bytes::Base64(data) => BASE64
+            .decode(data)
+            .map_err(|_| serde::de::Error::custom("invalid base64 frame data"))?,
+        Bytes::Legacy(bytes) => bytes,
+    };
+    Ok(Screenshot {
+        metadata: image.metadata,
+        bytes,
+    })
+}
+
+impl FrameEncodeResult {
+    pub fn into_response(mut self, request_id: String, base64: bool) -> RpcResponse {
+        // Keep the image out of the JSON Value tree until it is one string.
+        // Serializing a Vec<u8> directly allocates a Value per byte at both ends.
+        let data = base64.then(|| BASE64.encode(std::mem::take(&mut self.screenshot.bytes)));
+        self.transport_bytes = 0;
+        let mut response = ok_response(request_id, &self);
+        let result = response.result.as_mut().expect("success contains a result");
+        // The [] placeholder has the same encoded length as an empty string.
+        // Base64 never needs JSON escaping. Count the result without building
+        // another full copy of the payload for transport diagnostics.
+        let header = serde_json::to_vec(result)
+            .expect("valid frame result")
+            .len();
+        let body = header - 1 + data.as_ref().map_or(0, String::len);
+        let estimate = body + body.ilog10() as usize + 1;
+        let total = body + estimate.ilog10() as usize + 1;
+        result["transport_bytes"] = total.into();
+        if let Some(data) = data {
+            result["screenshot"]["bytes"] = data.into();
+        }
+        response
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -357,6 +441,9 @@ pub fn computer_error(error: ComputerError) -> RpcError {
         ComputerError::AlreadyInitialized => ("ALREADY_INITIALIZED", false),
         ComputerError::ForegroundDenied(_) => ("FOREGROUND_DENIED", false),
         ComputerError::FocusNotAcquired(_) => ("FOCUS_NOT_ACQUIRED", false),
+        ComputerError::Unsupported { capability, .. } if capability == "background_only" => {
+            ("BACKGROUND_UNAVAILABLE", false)
+        }
         ComputerError::Unsupported { .. } => ("UNSUPPORTED", false),
         ComputerError::CapabilityGap { .. } => ("CAPABILITY_GAP", false),
         ComputerError::IntegrityMismatch(_) => ("INTEGRITY_MISMATCH", false),
@@ -390,7 +477,107 @@ pub fn transport_error(message: impl Into<String>, unknown_outcome: bool) -> Rpc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alice_computer_use_core::{CoordinateSpace, DpiScale, Point, ScreenshotMetadata};
     use std::io::Cursor;
+
+    fn sample_frame() -> FrameEncodeResult {
+        FrameEncodeResult {
+            screenshot: Screenshot {
+                metadata: ScreenshotMetadata {
+                    frame_id: "frame-1".into(),
+                    display_id: Some("display-2".into()),
+                    width: 128,
+                    height: 128,
+                    mime_type: "image/png".into(),
+                    coordinate_space: CoordinateSpace::ScreenshotPixel,
+                    desktop_origin: Point { x: -128.0, y: 0.0 },
+                    dpi: DpiScale::ONE,
+                    scale: DpiScale::ONE,
+                    pixel_to_desktop_scale: Some(DpiScale::ONE),
+                    captured_at: None,
+                },
+                bytes: (0..=255).cycle().take(65536).collect(),
+            },
+            encoding: FrameEncoding::Png,
+            cache_hit: true,
+            encode_micros: 12,
+            transport_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn display_and_window_capture_selectors_are_disjoint() {
+        let window = serde_json::json!({"session_id":"s", "window_id":"w"});
+        assert!(serde_json::from_value::<ScreenshotParams>(window.clone()).is_err());
+        assert!(serde_json::from_value::<FrameCaptureParams>(window.clone()).is_err());
+        assert!(serde_json::from_value::<WindowFrameCaptureParams>(window).is_ok());
+        let mixed = serde_json::json!({"session_id":"s", "window_id":"w","display_id":"d"});
+        assert!(serde_json::from_value::<WindowFrameCaptureParams>(mixed).is_err());
+    }
+
+    #[test]
+    fn compact_frame_transport_round_trips_and_reduces_wire_size() {
+        let sample = sample_frame();
+        let sizes = [false, true].map(|compact| {
+            let response = sample.clone().into_response("test".into(), compact);
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &response).unwrap();
+            let size = bytes.len();
+            let payload = read_frame(&mut Cursor::new(bytes)).unwrap().unwrap();
+            let result = decode_json::<RpcResponse>(&payload)
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(result["screenshot"]["bytes"].is_string(), compact);
+            assert_eq!(
+                result["transport_bytes"],
+                serde_json::to_vec(&result).unwrap().len()
+            );
+            let decoded: FrameEncodeResult = serde_json::from_value(result).unwrap();
+            assert_eq!(decoded.screenshot, sample.screenshot);
+            assert!(decoded.cache_hit);
+            size
+        });
+        println!(
+            "65536 synthetic bytes, framed RPC: legacy={}, compact={}",
+            sizes[0], sizes[1]
+        );
+        assert!(sizes[1] * 2 < sizes[0]);
+    }
+
+    #[test]
+    fn frame_encoding_is_opt_in_and_malformed_data_is_rejected() {
+        let params = FrameEncodeParams {
+            session_id: "session".into(),
+            frame_id: "frame".into(),
+            encoding: FrameEncoding::Png,
+        };
+        let legacy = serde_json::to_value(&params).unwrap();
+        assert!(
+            !serde_json::from_value::<FrameEncodeRequest>(legacy)
+                .unwrap()
+                .base64
+        );
+        let new = serde_json::to_value(FrameEncodeRequest {
+            params,
+            base64: true,
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<FrameEncodeParams>(new)
+                .unwrap()
+                .frame_id
+                .as_str(),
+            "frame"
+        );
+
+        let mut value = sample_frame()
+            .into_response("r".into(), true)
+            .result
+            .unwrap();
+        value["screenshot"]["bytes"] = "not base64!".into();
+        assert!(serde_json::from_value::<FrameEncodeResult>(value).is_err());
+    }
 
     #[test]
     fn framing_round_trips_and_rejects_partial_payload() {

@@ -1,6 +1,6 @@
 use alice_computer_use_core::{
     ComputerAccessBoundary, ComputerAction, ComputerExecutionIntent, ComputerExecutionRequest,
-    SemanticAction, Window, WindowId,
+    MouseButton, SemanticAction, Window, WindowId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -221,6 +221,15 @@ pub(crate) fn risk_for(request: &ComputerExecutionRequest) -> ComputerRiskLevel 
             }
         },
         ComputerExecutionIntent::Pixel { action, .. } => match action {
+            ComputerAction::DeliverFiles { .. } => ComputerRiskLevel::ExternalEffect,
+            // A background drag can write AXValue or UIA RangeValue.
+            // Admission precedes hit testing, so use the write risk.
+            ComputerAction::Drag {
+                button: MouseButton::Left,
+                ..
+            } if request.execution_mode.uses_native_background() => {
+                ComputerRiskLevel::ContentMutation
+            }
             ComputerAction::Click { .. }
             | ComputerAction::DoubleClick { .. }
             | ComputerAction::RightClick { .. }
@@ -266,6 +275,85 @@ mod tests {
         ComputerExecutionRequest::semantic(SemanticAction::Focus {
             element_id: ElementId::new("element"),
         })
+    }
+
+    #[test]
+    fn document_and_view_transfers_require_external_effect_approval() {
+        use alice_computer_use_core::FileDestination;
+        let mut policy = ComputerPolicy::default();
+        policy.set_profile(ComputerApprovalProfile::Balanced);
+        for destination in [
+            FileDestination::OpenDocuments,
+            FileDestination::DropAt(Point { x: 5.0, y: 12.0 }),
+        ] {
+            let request = ComputerExecutionRequest::pixel(
+                ComputerAction::DeliverFiles {
+                    files: vec!["private-name".into()],
+                    destination,
+                },
+                Some(WindowId::new("target")),
+            )
+            .background_only();
+            assert!(matches!(
+                policy.admit("handoff", &owner(None), &request, None),
+                Err(BrokerError::ApprovalRequired {
+                    risk: ComputerRiskLevel::ExternalEffect,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn potential_slider_write_needs_range_write_approval() {
+        let mut policy = ComputerPolicy::default();
+        policy.set_profile(ComputerApprovalProfile::Balanced);
+        let point = |x| Coordinate {
+            space: CoordinateSpace::DesktopPhysical,
+            point: Point { x, y: 20.0 },
+            extent: Size {
+                width: 100.0,
+                height: 100.0,
+            },
+            dpi: DpiScale::ONE,
+            display_id: None,
+            frame_id: None,
+        };
+        let drag = |button| {
+            ComputerExecutionRequest::pixel(
+                ComputerAction::Drag {
+                    from: point(25.0),
+                    to: point(75.0),
+                    button,
+                },
+                Some(WindowId::new("slider")),
+            )
+        };
+        let left = drag(MouseButton::Left);
+        for request in [left.clone(), left.clone().background_only()] {
+            let decision = policy.admit("slider", &owner(None), &request, None);
+            if cfg!(target_os = "macos")
+                || (cfg!(windows)
+                    && request.execution_mode
+                        == alice_computer_use_core::ComputerExecutionMode::BackgroundOnly)
+            {
+                assert!(matches!(
+                    decision,
+                    Err(BrokerError::ApprovalRequired {
+                        risk: ComputerRiskLevel::ContentMutation,
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    decision,
+                    Ok(ComputerPolicyDecision::Allowed { .. })
+                ));
+            }
+        }
+        for request in [left.takeover_only(), drag(MouseButton::Right)] {
+            assert_eq!(risk_for(&request), ComputerRiskLevel::BenignInteraction);
+        }
     }
 
     #[test]

@@ -4,8 +4,12 @@
 //! contract is exposed here.
 //! This backend does not read the clipboard or launch processes.
 
+mod background;
+mod file_delivery;
 #[path = "uia.rs"]
 mod uia;
+pub use file_delivery::WindowsFileReceiver;
+mod window_capture;
 
 use super::{Capability, CapabilityState, ComputerBackend};
 use alice_computer_use_core::{
@@ -89,6 +93,7 @@ pub struct WinNativeBackend {
     initialized: bool,
     dpi: u32,
     uia: UiaStore,
+    deliveries: HashMap<ComputerSessionId, alice_computer_files::FileStore>,
     pressed: HashMap<ComputerSessionId, PressedState>,
     topology: Option<NativeTopology>,
     next_frame: u64,
@@ -160,6 +165,7 @@ const FRAME_TOMBSTONE_LIMIT: usize = 64;
 
 struct StoredFrame {
     metadata: CaptureFrameMetadata,
+    window: Option<window_capture::WindowBinding>,
     pixels: Vec<u8>,
     encoded_png: Option<Vec<u8>>,
 }
@@ -558,7 +564,7 @@ pub struct NativeCaptureProfile {
     pub png_bytes: usize,
 }
 
-struct GdiCaptureResult {
+struct BgraCapture {
     bgra: Vec<u8>,
     width: u32,
     height: u32,
@@ -572,7 +578,7 @@ fn capture_gdi_bgra(
     source_y: i32,
     width: i32,
     height: i32,
-) -> Result<GdiCaptureResult, ComputerError> {
+) -> Result<BgraCapture, ComputerError> {
     let started = Instant::now();
     let screen_dc = unsafe { GetDC(None) };
     if screen_dc.0.is_null() {
@@ -650,7 +656,7 @@ fn capture_gdi_bgra(
                 )));
             }
             let pixel_readback_micros = readback_started.elapsed().as_micros();
-            Ok(GdiCaptureResult {
+            Ok(BgraCapture {
                 bgra,
                 width: width as u32,
                 height: height as u32,
@@ -682,7 +688,7 @@ fn encode_bgra_png_with_mode(
     let conversion_started = Instant::now();
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for row in bgra.chunks(stride as usize).take(height as usize) {
-        for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
+        for pixel in row[..width as usize * 4].chunks_exact(4) {
             rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
     }
@@ -764,6 +770,7 @@ impl WinNativeBackend {
             initialized: false,
             dpi: 96,
             uia: UiaStore::default(),
+            deliveries: HashMap::new(),
             pressed: HashMap::new(),
             topology: None,
             next_frame: 0,
@@ -988,6 +995,7 @@ impl WinNativeBackend {
     ) -> Result<SecurityDecision, ComputerError> {
         let operation = action_name(action);
         let hwnd = match action {
+            ComputerAction::DeliverFiles { .. } => return Err(unsupported_file_delivery()),
             ComputerAction::FocusWindow { window_id } => {
                 let decision = self.security_decision_for_window_id(window_id, operation)?;
                 Self::admit_security(&decision)?;
@@ -1104,6 +1112,15 @@ impl WinNativeBackend {
         Ok(hwnd)
     }
 
+    /// Check that an opaque sidecar reference still names the observed
+    /// owner. Windows can recycle a destroyed HWND for a different process.
+    pub fn window_owner_pid(window_id: &WindowId) -> Option<u32> {
+        let hwnd = Self::hwnd(window_id).ok()?;
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (thread != 0 && pid != 0).then_some(pid)
+    }
+
     fn focus(&self, window_id: &WindowId) -> Result<HWND, ComputerError> {
         let hwnd = Self::hwnd(window_id)?;
         unsafe {
@@ -1199,6 +1216,39 @@ impl WinNativeBackend {
         session: &ComputerSessionId,
         coordinate: &Coordinate,
     ) -> Result<(i32, i32, String), ComputerError> {
+        self.resolve_coordinate(session, coordinate, None)
+    }
+
+    fn background_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: &WindowId,
+    ) -> Result<(i32, i32, String), ComputerError> {
+        if coordinate.space != CoordinateSpace::ScreenshotPixel {
+            return Err(ComputerError::InvalidCoordinate(
+                "background pointer actions require window screenshot pixels".into(),
+            ));
+        }
+        self.resolve_coordinate(session, coordinate, Some(target))
+    }
+
+    fn resolve_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: Option<&WindowId>,
+    ) -> Result<(i32, i32, String), ComputerError> {
+        if coordinate.frame_id.is_some() && coordinate.space != CoordinateSpace::ScreenshotPixel {
+            return Err(ComputerError::InvalidCoordinate(
+                "a frame id requires screenshot pixel coordinates".into(),
+            ));
+        }
+        if !coordinate.point.x.is_finite() || !coordinate.point.y.is_finite() {
+            return Err(ComputerError::InvalidCoordinate(
+                "coordinate point must be finite".into(),
+            ));
+        }
         if coordinate.extent.width <= 0.0
             || coordinate.extent.height <= 0.0
             || coordinate.dpi.x <= 0.0
@@ -1284,6 +1334,13 @@ impl WinNativeBackend {
                         "screenshot frame {frame_id} is unavailable"
                     ))
                 })?;
+                if let Some(window) = store.frames.get(frame_id).and_then(|f| f.window.as_ref()) {
+                    window.validate_coordinate(self, target, coordinate, metadata)?;
+                } else if target.is_some() {
+                    return Err(ComputerError::InvalidCoordinate(
+                        "display frames cannot target a background window".into(),
+                    ));
+                }
                 let screenshot_metadata = ScreenshotMetadata {
                     frame_id: metadata.frame_id.clone(),
                     display_id: Some(metadata.display_id.clone()),
@@ -2061,6 +2118,17 @@ impl WinNativeBackend {
         if modifiers.is_empty() {
             return self.send_pointer_action(session, action);
         }
+        // Reject a scoped window image before sending any global modifier,
+        // including when it appears only in a later drag waypoint.
+        let path = match action {
+            ComputerPointerAction::Drag { path, .. } => path.as_slice(),
+            ComputerPointerAction::Click { at, .. }
+            | ComputerPointerAction::Move { to: at }
+            | ComputerPointerAction::Scroll { at, .. } => std::slice::from_ref(at),
+        };
+        for point in path {
+            self.coordinate(session, point)?;
+        }
         let mut pressed = 0usize;
         for modifier in modifiers {
             if let Err(error) = self.send_key_transition(modifier, true) {
@@ -2149,17 +2217,7 @@ impl WinNativeBackend {
         display_id: &DisplayId,
     ) -> Result<CaptureFrameMetadata, ComputerError> {
         self.validate_display_id(display_id)?;
-        let (topology_generation, display) = {
-            let topology = self.topology()?;
-            (
-                topology.topology.topology_generation,
-                topology
-                    .topology
-                    .display(display_id)
-                    .map_err(ComputerError::from)?
-                    .clone(),
-            )
-        };
+        let display = self.topology()?.topology.display(display_id)?.clone();
         let width = display.physical_size.width.round() as i32;
         let height = display.physical_size.height.round() as i32;
         if width <= 0 || height <= 0 {
@@ -2173,6 +2231,17 @@ impl WinNativeBackend {
             width,
             height,
         )?;
+        self.store_capture(session, &display, None, gdi)
+    }
+
+    fn store_capture(
+        &mut self,
+        session: &ComputerSessionId,
+        display: &DisplayInfo,
+        window: Option<window_capture::WindowBinding>,
+        capture: BgraCapture,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        let topology_generation = self.topology()?.topology.topology_generation;
         let frame_id = FrameId::new(format!("frame-{}-{}", topology_generation, self.next_frame));
         self.next_frame = self.next_frame.saturating_add(1);
         let metadata = CaptureFrameMetadata {
@@ -2180,16 +2249,17 @@ impl WinNativeBackend {
             display_id: display.id.clone(),
             topology_generation,
             coordinate_space: CoordinateSpace::ScreenshotPixel,
-            desktop_origin: display.physical_bounds.origin,
+            desktop_origin: window
+                .as_ref()
+                .map_or(display.physical_bounds.origin, |w| w.origin()),
             dpi: display.dpi,
             scale: display.scale,
-            // The Windows backend is per-monitor DPI aware and GDI returns
-            // physical pixels in the same DesktopPhysical coordinate space.
+            // Both GDI and WGC frames use physical desktop pixels.
             pixel_to_desktop_scale: Some(DpiScale::ONE),
-            width: gdi.width,
-            height: gdi.height,
+            width: capture.width,
+            height: capture.height,
             pixel_format: FramePixelFormat::Bgra8,
-            stride: gdi.stride,
+            stride: capture.stride,
             captured_at: Some(SystemTime::now()),
             content_revision: self.next_frame,
             stale_topology: false,
@@ -2197,14 +2267,15 @@ impl WinNativeBackend {
         let store_started = Instant::now();
         self.frame_store_mut(session).insert(StoredFrame {
             metadata: metadata.clone(),
-            pixels: gdi.bgra,
+            window,
+            pixels: capture.bgra,
             encoded_png: None,
         })?;
         let store = self.frame_store_mut(session);
         store.capture_count = store.capture_count.saturating_add(1);
         store.total_capture_micros = store
             .total_capture_micros
-            .saturating_add(gdi.capture_micros);
+            .saturating_add(capture.capture_micros);
         store.total_store_micros = store
             .total_store_micros
             .saturating_add(store_started.elapsed().as_micros());
@@ -2478,8 +2549,16 @@ fn inspect_hwnd_security(hwnd: HWND) -> Result<(u32, ProcessSecurityContext), Co
     }
 }
 
+fn unsupported_file_delivery() -> ComputerError {
+    ComputerError::Unsupported {
+        capability: "background_only".into(),
+        detail: "File delivery requires an authorized receiver and strict background mode".into(),
+    }
+}
+
 fn action_name(action: &ComputerAction) -> &'static str {
     match action {
+        ComputerAction::DeliverFiles { .. } => "deliver_files",
         ComputerAction::FocusWindow { .. } => "focus_window",
         ComputerAction::MovePointer { .. } => "move_pointer",
         ComputerAction::Click { .. } => "click",
@@ -2842,6 +2921,7 @@ impl ComputerBackend for WinNativeBackend {
         self.pressed.clear();
         self.initialized = false;
         self.uia.clear();
+        self.deliveries.clear();
         self.topology = None;
         self.frames.clear();
         self.capability_cache.clear();
@@ -2905,6 +2985,11 @@ impl ComputerBackend for WinNativeBackend {
                 name: "screenshot",
                 state: CapabilityState::Supported,
                 detail: "Win32 GDI per-display desktop capture encoded as standard PNG with explicit frame/display metadata",
+            },
+            Capability {
+                name: "window_capture",
+                state: if Self::window_capture_supported() { CapabilityState::Supported } else { CapabilityState::Unsupported },
+                detail: "Windows Graphics Capture for an individual visible, non-minimized window. No desktop fallback.",
             },
             Capability {
                 name: "observation",
@@ -3011,6 +3096,14 @@ impl ComputerBackend for WinNativeBackend {
         self.capture_display_frame(session, screen)
     }
 
+    async fn capture_window_frame(
+        &mut self,
+        session: &ComputerSessionId,
+        window: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        self.capture_native_window(session, window)
+    }
+
     async fn frame_metadata(
         &mut self,
         session: &ComputerSessionId,
@@ -3088,6 +3181,7 @@ impl ComputerBackend for WinNativeBackend {
         self.refresh_topology()?;
         self.preflight_action(session, action)?;
         let (detail, action_name) = match action {
+            ComputerAction::DeliverFiles { .. } => return Err(unsupported_file_delivery()),
             ComputerAction::FocusWindow { window_id } => {
                 self.focus(window_id)?;
                 (
@@ -3505,8 +3599,8 @@ impl ComputerBackend for WinNativeBackend {
                     decision.boundary,
                     ComputerAccessBoundary::ElevationRequired
                 ),
-                foreground_required: true,
-                reasons: Vec::new(),
+                foreground_required: false,
+                reasons: vec!["Physical input requires the foreground. Strict background is limited to supported UIA patterns and registered file receivers.".into()],
             },
             security: window.security.clone(),
             semantic_generation,
@@ -3610,8 +3704,14 @@ impl ComputerBackend for WinNativeBackend {
         session: &ComputerSessionId,
         request: &ComputerExecutionRequest,
     ) -> Result<ComputerExecutionResult, ComputerError> {
+        request.validate_file_delivery()?;
         self.ensure_initialized()?;
         self.refresh_topology()?;
+        if request.execution_mode == alice_computer_use_core::ComputerExecutionMode::BackgroundOnly
+        {
+            // This branch never reaches the SendInput or focus paths below.
+            return self.execute_background(session, request);
+        }
         let total_started = Instant::now();
         let display = self.primary_display_info()?;
         let mut security = None;
@@ -3683,9 +3783,12 @@ impl ComputerBackend for WinNativeBackend {
             ComputerExecutionIntent::Pixel {
                 action,
                 target_window_id,
-                ..
+                target_application,
             } => {
-                if request.strategy == ComputerExecutionStrategy::SemanticOnly {
+                if target_application.is_some() {
+                    final_outcome = ComputerExecutionOutcome::InvalidRequest;
+                    explanation = Some("Windows requires a window target for input".into());
+                } else if request.strategy == ComputerExecutionStrategy::SemanticOnly {
                     final_outcome = ComputerExecutionOutcome::InvalidRequest;
                     explanation =
                         Some("SemanticOnly cannot execute a Pixel execution intent".into());
@@ -3953,6 +4056,7 @@ impl ComputerBackend for WinNativeBackend {
     async fn close_session(&mut self, session: &ComputerSessionId) -> Result<(), ComputerError> {
         self.release_pressed(session);
         self.uia.close_session(session);
+        self.deliveries.remove(session);
         self.frames.remove(session);
         self.capability_cache.remove(session);
         Ok(())
@@ -4588,6 +4692,7 @@ mod frame_store_tests {
                 content_revision: generation,
                 stale_topology: false,
             },
+            window: None,
             pixels,
             encoded_png: None,
         }

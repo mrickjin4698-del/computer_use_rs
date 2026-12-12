@@ -8,8 +8,12 @@ permissions:
   contents: read
 
 jobs:
-  test-windows:
-    runs-on: windows-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,5 +21,24 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Compile Windows interactive acceptance tests and fixture
+        if: runner.os == 'Windows'
+        run: cargo test --locked --workspace --all-targets --all-features --no-run
+      - name: Build macOS helper and AppKit file receiver
+        if: runner.os == 'macOS'
+        run: swift build --package-path macos-native-helper -c release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci --ignore-scripts
+        working-directory: sdk/typescript
+      - run: python scripts/test-sdks.py
+      - name: Test Chromium events, input stability, bindings and transfers on loopback fixtures
+        run: python scripts/test-browser.py --mcp target/debug/alice-computer-mcp${{ runner.os == 'Windows' && '.exe' || '' }}

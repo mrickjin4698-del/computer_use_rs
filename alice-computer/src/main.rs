@@ -14,15 +14,17 @@ use alice_computer_use_runtime::{ComputerRuntime, WinNativeBackend};
 use alice_computer_use_sidecar_protocol::{
     computer_error, decode_json, error_response, invalid_params, ok_response, read_frame,
     write_frame, ActionParams, CapabilityInfo, CapabilityProbeParams, ExecutionPerformParams,
-    FrameCaptureParams, FrameCaptureResult, FrameEncodeParams, FrameEncodeResult, FrameIdParams,
+    FrameCaptureParams, FrameCaptureResult, FrameEncodeRequest, FrameEncodeResult, FrameIdParams,
     HealthResult, HelloResult, RpcError, RpcRequest, ScreenshotParams, SemanticActionParams,
     SemanticObserveParams, SemanticValidateParams, SessionCleanupResult, SessionParams,
-    SessionResult, ShutdownResult, BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
+    SessionResult, ShutdownResult, WindowFrameCaptureParams, WindowFrameCaptureResult,
+    BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
     env,
+    hash::BuildHasher,
     io::{self, Write},
     path::PathBuf,
     process,
@@ -382,18 +384,24 @@ impl ServerState {
 
 #[cfg(any(windows, target_os = "macos"))]
 struct WindowMap {
+    session_nonce: u64,
     next_id: u64,
     public_to_backend: HashMap<WindowId, WindowId>,
     backend_to_public: HashMap<String, WindowId>,
+    owners: HashMap<WindowId, Option<u32>>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 impl WindowMap {
-    fn new() -> Self {
+    fn new(session_id: &ComputerSessionId) -> Self {
         Self {
+            // Counters restart at one. Use a fresh hash key per map so even a
+            // sidecar restart with a repeated session name gets a new scope.
+            session_nonce: RandomState::new().hash_one(session_id),
             next_id: 1,
             public_to_backend: HashMap::new(),
             backend_to_public: HashMap::new(),
+            owners: HashMap::new(),
         }
     }
 
@@ -401,7 +409,10 @@ impl WindowMap {
         if let Some(public_id) = self.backend_to_public.get(backend_id.as_str()) {
             return public_id.clone();
         }
-        let public_id = WindowId::new(format!("sidecar-window-{}", self.next_id));
+        let public_id = WindowId::new(format!(
+            "sidecar-window-{:016x}-{}",
+            self.session_nonce, self.next_id
+        ));
         self.next_id = self.next_id.saturating_add(1);
         self.backend_to_public
             .insert(backend_id.as_str().to_owned(), public_id.clone());
@@ -410,13 +421,37 @@ impl WindowMap {
         public_id
     }
 
+    fn observed_id(&mut self, id: &WindowId, pid: Option<u32>) -> WindowId {
+        if self
+            .owners
+            .insert(id.clone(), pid)
+            .is_some_and(|prior| prior != pid)
+        {
+            if let Some(expired) = self.backend_to_public.remove(id.as_str()) {
+                self.public_to_backend.remove(&expired);
+            }
+        }
+        self.public_id(id)
+    }
+
     fn backend_id(&self, public_id: &WindowId) -> Result<WindowId, RpcError> {
-        self.public_to_backend
+        let id = self
+            .public_to_backend
             .get(public_id)
             .cloned()
             .ok_or_else(|| {
                 RpcError::new("INVALID_WINDOW", "window id is not valid for this session")
-            })
+            })?;
+        #[cfg(windows)]
+        if let Some(owner) = self.owners.get(&id) {
+            if owner.is_none() || WinNativeBackend::window_owner_pid(&id) != *owner {
+                return Err(RpcError::new(
+                    "INVALID_WINDOW",
+                    "observed window owner changed",
+                ));
+            }
+        }
+        Ok(id)
     }
 }
 
@@ -533,6 +568,11 @@ async fn handle_request(
                 &HealthResult {
                     ready: true,
                     initialized: true,
+                    #[cfg(windows)]
+                    window_capture_supported: WinNativeBackend::window_capture_supported(),
+                    #[cfg(target_os = "macos")]
+                    window_capture_supported: true,
+                    background_only_supported: true,
                     session_count: state.sessions.len(),
                     pid: process::id(),
                     security: state.runtime.security_context().await.ok(),
@@ -546,7 +586,7 @@ async fn handle_request(
                 Ok(session) => {
                     let id = session.id().clone();
                     state.sessions.insert(id.clone(), session);
-                    state.window_maps.insert(id.clone(), WindowMap::new());
+                    state.window_maps.insert(id.clone(), WindowMap::new(&id));
                     ok_response(request_id, &SessionResult { session_id: id })
                 }
                 Err(error) => error_response(request_id, computer_error(error)),
@@ -586,6 +626,17 @@ async fn handle_request(
                         let windows = public_windows(state, &session.id().clone(), windows);
                         ok_response(request_id, &windows)
                     }
+                    Err(error) => error_response(request_id, sidecar_computer_error(error)),
+                },
+                Err(error) => error_response(request_id, error),
+            }
+        }
+        "display.topology" => {
+            match params::<SessionParams>(&request)
+                .and_then(|params| session(state, &params.session_id))
+            {
+                Ok(session) => match session.display_topology().await {
+                    Ok(topology) => ok_response(request_id, &topology),
                     Err(error) => error_response(request_id, sidecar_computer_error(error)),
                 },
                 Err(error) => error_response(request_id, error),
@@ -673,7 +724,7 @@ async fn handle_request(
                         let public_window_id = state
                             .window_maps
                             .entry(params.session_id)
-                            .or_insert_with(WindowMap::new)
+                            .or_insert_with_key(WindowMap::new)
                             .public_id(&backend_window_id);
                         ok_response(request_id, &public_window_id)
                     }
@@ -715,6 +766,27 @@ async fn handle_request(
             }
             Err(error) => error_response(request_id, error),
         },
+        "frame.capture_window" => {
+            match params::<WindowFrameCaptureParams>(&request).and_then(|params| {
+                let session = session(state, &params.session_id)?;
+                let native = backend_window_id(state, &params.session_id, &params.window_id)?;
+                Ok((session, native, params.window_id))
+            }) {
+                Ok((session, native, window_id)) => {
+                    match session.capture_window_frame(&native).await {
+                        Ok(metadata) => ok_response(
+                            request_id,
+                            &WindowFrameCaptureResult {
+                                window_id,
+                                metadata,
+                            },
+                        ),
+                        Err(error) => error_response(request_id, sidecar_computer_error(error)),
+                    }
+                }
+                Err(error) => error_response(request_id, error),
+            }
+        }
         "frame.capture" => match params::<FrameCaptureParams>(&request).and_then(|params| {
             session(state, &params.session_id).map(|session| (session, params.display_id))
         }) {
@@ -757,27 +829,24 @@ async fn handle_request(
             },
             Err(error) => error_response(request_id, error),
         },
-        "frame.encode" => match params::<FrameEncodeParams>(&request)
-            .and_then(|params| session(state, &params.session_id).map(|session| (session, params)))
-        {
-            Ok((session, params)) => {
+        "frame.encode" => match params::<FrameEncodeRequest>(&request).and_then(|request| {
+            session(state, &request.params.session_id).map(|session| (session, request))
+        }) {
+            Ok((session, FrameEncodeRequest { params, base64 })) => {
                 let started = std::time::Instant::now();
                 match session
                     .encode_frame(&params.frame_id, params.encoding)
                     .await
                 {
                     Ok(encoded) => {
-                        let mut result = FrameEncodeResult {
+                        let result = FrameEncodeResult {
                             screenshot: encoded.screenshot,
                             encoding: encoded.encoding,
                             cache_hit: encoded.cache_hit,
                             encode_micros: encoded.encode_micros.max(started.elapsed().as_micros()),
                             transport_bytes: 0,
                         };
-                        result.transport_bytes = serde_json::to_vec(&result)
-                            .map(|bytes| bytes.len())
-                            .unwrap_or_default();
-                        ok_response(request_id, &result)
+                        result.into_response(request_id, base64)
                     }
                     Err(error) => error_response(request_id, sidecar_computer_error(error)),
                 }
@@ -894,11 +963,11 @@ fn public_windows(
     let map = state
         .window_maps
         .entry(session_id.clone())
-        .or_insert_with(WindowMap::new);
+        .or_insert_with_key(WindowMap::new);
     windows
         .into_iter()
         .map(|mut window| {
-            window.id = map.public_id(&window.id);
+            window.id = map.observed_id(&window.id, window.process_id);
             window
         })
         .collect()
@@ -1076,7 +1145,7 @@ fn public_execution_result(
     let map = state
         .window_maps
         .entry(session_id.clone())
-        .or_insert_with(WindowMap::new);
+        .or_insert_with_key(WindowMap::new);
     let public_window = |map: &mut WindowMap, window_id: &WindowId| map.public_id(window_id);
     match &mut result.requested_intent {
         ComputerExecutionIntent::Pixel {
@@ -1108,6 +1177,7 @@ fn public_action(mut action: ComputerAction, map: &mut WindowMap) -> ComputerAct
         target.as_ref().map(|window_id| map.public_id(window_id))
     };
     match &mut action {
+        ComputerAction::DeliverFiles { files, .. } => files.clear(),
         ComputerAction::TypeText { target, .. }
         | ComputerAction::KeyPress { target, .. }
         | ComputerAction::Hotkey { target, .. }
@@ -1216,6 +1286,58 @@ fn capability_info(capability: alice_computer_use_runtime::Capability) -> Capabi
 #[cfg(test)]
 mod tests {
     use super::RequestReplayWindow;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn public_file_receipts_remove_sensitive_paths() {
+        use super::{public_action, ComputerAction, ComputerSessionId, WindowMap};
+        let mut map = WindowMap::new(&ComputerSessionId::new("delivery"));
+        let action = ComputerAction::DeliverFiles {
+            files: vec!["private-name".into()],
+            destination: alice_computer_use_core::FileDestination::OpenDocuments,
+        };
+        let receipt = serde_json::to_string(&public_action(action, &mut map)).unwrap();
+        assert!(!receipt.contains("private-name"));
+        assert!(receipt.contains("OpenDocuments"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn recycled_window_handle_expires_the_old_public_id() {
+        use super::{ComputerSessionId, WindowId, WindowMap};
+        let mut map = WindowMap::new(&ComputerSessionId::new("windows"));
+        let handle = WindowId::new("123");
+        let first = map.observed_id(&handle, Some(7));
+        assert_eq!(map.observed_id(&handle, Some(7)), first);
+        let second = map.observed_id(&handle, Some(9));
+        assert_ne!(first, second);
+        assert_eq!(map.backend_id(&first).unwrap_err().code, "INVALID_WINDOW");
+        assert_ne!(map.observed_id(&handle, Some(7)), first);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn window_ids_stay_stable_in_one_session_and_expire_on_recovery() {
+        use super::{ComputerSessionId, WindowId, WindowMap};
+
+        let session = ComputerSessionId::new("original");
+        let mut original = WindowMap::new(&session);
+        let backend = WindowId::new("private-window-handle");
+        let id = original.public_id(&backend);
+        assert_eq!(original.public_id(&backend), id);
+        assert_eq!(original.backend_id(&id).unwrap(), backend);
+        assert!(!id.as_str().contains(backend.as_str()));
+
+        for replacement in [ComputerSessionId::new("another"), session] {
+            let mut recovered = WindowMap::new(&replacement);
+            let next = recovered.public_id(&WindowId::new("different-first-window"));
+            assert_ne!(next, id);
+            assert_eq!(
+                recovered.backend_id(&id).unwrap_err().code,
+                "INVALID_WINDOW"
+            );
+        }
+    }
 
     #[test]
     fn request_replay_window_rejects_recent_duplicates_and_stays_bounded() {

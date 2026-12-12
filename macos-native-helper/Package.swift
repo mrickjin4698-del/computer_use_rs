@@ -9,8 +9,10 @@ let package = Package(
     ],
     products: [
         .executable(name: "alice-computer-native", targets: ["AliceComputerNative"]),
+        .library(name: "AliceFileDrop", targets: ["AliceFileDrop"]),
     ],
     targets: [
+        .target(name: "AliceFileDrop"),
         .executableTarget(
             name: "AliceComputerNative",
             path: "Sources/AliceComputerNative"

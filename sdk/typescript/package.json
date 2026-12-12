@@ -1,0 +1,21 @@
+{
+  "name": "@alice-computer/sdk",
+  "version": "0.1.0",
+  "description": "Typed Node.js client for the local Alice Computer MCP adapter",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && tsc --noEmit --strict --target ES2022 --module NodeNext test/types.ts && node --test test/client.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "~5.9.3"
+  }
+}
