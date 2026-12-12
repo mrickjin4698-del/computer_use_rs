@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "alice-computer-files",
     "alice-computer-use-core",
     "alice-computer-use-runtime",
     "alice-computer-use-sidecar-protocol",

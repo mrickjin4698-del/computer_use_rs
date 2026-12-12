@@ -9,6 +9,7 @@ pub(crate) struct Scan<'a> {
     pub query: Option<&'a str>,
     pub limit: usize,
     pub allow_upload: bool,
+    pub allow_drop: bool,
     pub allow_download: bool,
     pub origins: &'a [String],
 }
@@ -197,7 +198,7 @@ pub(super) fn capture(
         "executionContextId":context,"objectGroup":OBJECT_GROUP,"functionDeclaration":SNAPSHOT,
         "arguments":[{"value":config.token},{"value":config.query},{"value":config.limit},
         {"value":main && config.allow_upload},{"value":main && config.allow_download},{"value":origins},
-        {"value":expected_origin}],
+        {"value":expected_origin},{"value":main && config.allow_drop}],
         "returnByValue":false
     }))?;
     let object_id = remote["result"]["objectId"]

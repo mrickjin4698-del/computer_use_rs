@@ -2,6 +2,22 @@
 import { Computer, type Action } from "@alice-computer/sdk";
 
 declare const computer: Computer;
+const selected = { window_id: "target", files: ["/approved/report.txt"] } as const;
+const opened = await computer.openFiles(selected);
+const performed: "performed" = opened.data.final_outcome;
+const dropped = await computer.dropFiles({ ...selected, x: 20, y: 15.5 });
+const delivered: boolean = dropped.data.verification.verified;
+// @ts-expect-error a drop needs a window-local point
+await computer.dropFiles(selected);
+// @ts-expect-error desktop file delivery cannot request takeover
+await computer.openFiles({ ...selected, execution_mode: "takeover_only" });
+// @ts-expect-error a desktop file request must identify a window
+await computer.openFiles({ files: selected.files });
+const shot = await computer.screenshot({ window_id: "w" });
+const scope: "window" | "display" | undefined = shot.data.metadata.capture_scope;
+await computer.observe({ window_id: "w", screenshot_scope: "window", include_screenshot: true });
+// @ts-expect-error window and display selectors are mutually exclusive
+await computer.screenshot({ window_id: "w", screen_id: "d" });
 const { data: layout } = await computer.observe({ display_metadata: true });
 const bounds = layout.display_topology?.virtual_desktop_bounds;
 const widths: number[] = layout.display.map(display => display.physical_size.width);
@@ -101,6 +117,18 @@ const ref = state.data.snapshot.refs[0]!.ref;
 const multiple: boolean | undefined = state.data.snapshot.refs[0]!.multiple;
 const upload = await computer.browserSetInputFiles({ ...page, ref, files: ["/approved/test.txt"] as const });
 const fileCount: number = upload.data.file_count;
+const zone = state.data.snapshot.refs.find(r => r.actions.includes("drop_files"));
+if (zone) {
+  const dropped = await computer.browserDropFiles({ ...page, ref: zone.ref, files: ["/drop/test.txt"] as const });
+  const droppedCount: number = dropped.data.file_count;
+  const dispatched: "dispatched" = dropped.data.effect;
+  // @ts-expect-error a confirmed drop returns metadata only
+  dropped.data.files;
+}
+// @ts-expect-error file drops require a list of paths
+await computer.browserDropFiles({ ...page, ref, files: "/drop/test.txt" });
+// @ts-expect-error file drops need an explicit target ref
+await computer.browserDropFiles({ ...page, files: ["/drop/test.txt"] });
 const download = await computer.browserDownload({ ...page, ref, destination_root: "/approved" });
 const downloadId: string = download.data.download_id;
 const bytes: number = download.data.bytes;

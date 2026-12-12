@@ -66,6 +66,28 @@ class ComputerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             computer.health()
 
+    def test_window_capture_rejects_ambiguous_or_unconfirmed_images(self):
+        with self.client() as computer:
+            for options in ({"window_id": " "}, {"window_id": None}, {"screen_id": "d", "window_id": "w"}):
+                with self.assertRaises(ValueError):
+                    computer.screenshot(**options)
+            with self.assertRaises(ValueError):
+                computer.observe(screenshot_scope="window", include_screenshot=True)
+            with self.assertRaises(ValueError):
+                computer.observe(screenshot_scope="window", window_id="w")
+            # A peer claiming support must also confirm the scope on the image.
+            with self.assertRaises(TransportError):
+                computer.screenshot(window_id="w")
+
+    def test_legacy_peer_never_receives_a_window_capture_request(self):
+        with self.client("legacy") as computer:
+            with self.assertRaises(ToolError) as caught:
+                computer.screenshot(window_id="w")
+            self.assertEqual(caught.exception.code, "UNSUPPORTED")
+            with self.assertRaises(ToolError):
+                computer.observe(window_id="w", screenshot_scope="window", include_screenshot=True)
+            self.assertEqual(computer.health().data["request"], 2)
+
     def test_display_metadata_does_not_request_capture(self):
         with self.client() as computer:
             view = computer.observe(display_metadata=True)
@@ -341,6 +363,61 @@ class ComputerTests(unittest.TestCase):
                     computer.browser_prepare(allow_launch=False, profile={"mode": "existing"})
                 self.assertTrue(caught.exception.outcome_unknown)
 
+    def test_desktop_file_actions_force_background_and_return_distinct_receipts(self):
+        for scenario, backend in [("ok", "mac-native"), ("desktop_win", "win-native")]:
+            with self.subTest(backend=backend), self.client(scenario, execution_mode="takeover_only") as computer:
+                files = [HERE / "private.txt"]
+                opened = computer.open_files(window_id="desk", files=files)
+                dropped = computer.drop_files(window_id="desk", files=files * 32, x=0, y=17.5)
+                for result, action, verified in [(opened, "open_files", False), (dropped, "drop_files", True)]:
+                    self.assertEqual(result.data, {
+                        "final_outcome": "performed", "fallback_used": False,
+                        "verification": {"detail": f"backend={backend}; route=background_{action}",
+                                         "verified": verified},
+                    })
+                    self.assertIsNone(result.png)
+                self.assertEqual(computer.health().data["request"], 4)
+
+    def test_desktop_file_actions_validate_locally(self):
+        class PrivatePath:
+            def __fspath__(self):
+                raise OSError("/private/secret.txt")
+
+        files = [HERE / "private.txt"]
+        with self.client() as computer:
+            for selection in [[], files * 33, "private", ["private.txt"], ["/tmp/pri\0vate"], [PrivatePath()]]:
+                with self.assertRaises(ValueError) as error:
+                    computer.open_files(window_id="desk", files=selection)
+                self.assertNotIn("private", str(error.exception))
+                self.assertIsNone(error.exception.__context__)
+            with self.assertRaises(ValueError):
+                computer.open_files(window_id="  ", files=files)
+            for coordinate in [True, -1, float("nan"), float("inf"), "private"]:
+                with self.assertRaises(ValueError):
+                    computer.drop_files(window_id="desk", files=files, x=0, y=coordinate)
+            self.assertEqual(computer.health().data["request"], 2)
+
+    def test_desktop_file_errors_are_redacted_and_never_replayed(self):
+        files = [HERE / "private.txt"]
+        with self.client("desktop_file_error") as computer:
+            for deliver in (computer.open_files, computer.drop_files):
+                point = {} if deliver == computer.open_files else {"x": 0, "y": 17.5}
+                with self.assertRaises(ToolError) as error:
+                    deliver(window_id="desk", files=files, **point)
+                failure = error.exception
+                self.assertTrue(failure.outcome_unknown)
+                self.assertFalse(failure.retryable)
+                self.assertNotIn("private", str(failure) + str(failure.data) + failure.message)
+                self.assertIsNone(failure.__context__)
+            self.assertEqual(computer.health().data["request"], 4)
+        for scenario in ("desktop_bad_route", "desktop_unverified", "desktop_fallback",
+                         "desktop_win_wrong_operation", "desktop_win_suffix"):
+            with self.client(scenario) as computer:
+                with self.assertRaises(TransportError) as error:
+                    computer.drop_files(window_id="desk", files=files, x=0, y=17.5)
+                self.assertTrue(error.exception.outcome_unknown)
+                self.assertNotIn("private", str(error.exception))
+
     def test_browser_file_actions_expose_only_confirmed_metadata(self):
         page = {"target_id": "B", "tab_id": "T"}
         with self.client() as computer:
@@ -351,13 +428,31 @@ class ComputerTests(unittest.TestCase):
             saved = computer.browser_download(**page, ref="download", destination_root=HERE)
             self.assertEqual(saved.data, {**page, "effect": "dispatched", "download_id": "doc_1.txt", "bytes": 0})
 
+    def test_browser_drop_files_uses_distinct_action_and_snapshot_of_files(self):
+        page = {"target_id": "B", "tab_id": "T"}
+        with self.client("drop") as computer:
+            refs = computer.get_browser_state(**page).data["snapshot"]["refs"]
+            zone, = [r for r in refs if "drop_files" in r["actions"]]
+
+            class FirstFile:
+                def __fspath__(self):
+                    files.clear()
+                    return str(HERE / "first.txt")
+
+            files = [FirstFile(), *(HERE / f"sample-{i}.txt" for i in range(31))]
+            dropped = computer.browser_drop_files(**page, ref=zone["ref"], files=files)
+            self.assertEqual(dropped.data, {**page, "effect": "dispatched", "file_count": 32})
+            self.assertIsNone(dropped.png)
+            self.assertEqual(computer.health().data["request"], 4)
+
     def test_browser_invalid_file_requests_never_dispatched(self):
         element = {"target_id": "B", "tab_id": "T", "ref": "file"}
         with self.client() as computer:
             for files in ([], [HERE] * 33, ["private"], [str(HERE) + "\0private"], str(HERE)):
-                with self.assertRaises(ValueError) as caught:
-                    computer.browser_set_input_files(**element, files=files)
-                self.assertNotIn("private", str(caught.exception))
+                for action in (computer.browser_set_input_files, computer.browser_drop_files):
+                    with self.assertRaises(ValueError) as caught:
+                        action(**element, files=files)
+                    self.assertNotIn("private", str(caught.exception))
             with self.assertRaises(ValueError):
                 computer.browser_download(**element, destination_root="relative")
             self.assertEqual(computer.health().data["request"], 2)
@@ -373,11 +468,20 @@ class ComputerTests(unittest.TestCase):
                         computer.browser_download(**element, destination_root=HERE)
                 self.assertTrue(caught.exception.outcome_unknown)
 
+    def test_browser_drop_files_unknown_outcome_for_unconfirmed_delivery(self):
+        for scenario in ("wrong_target", "wrong_tab", "wrong_count", "file_unknown"):
+            with self.subTest(scenario=scenario), self.client(scenario) as computer:
+                with self.assertRaises(TransportError) as caught:
+                    computer.browser_drop_files(target_id="B", tab_id="T", ref="zone", files=[HERE / "fake_mcp.py"])
+                self.assertTrue(caught.exception.outcome_unknown)
+                self.assertNotIn(str(HERE), str(caught.exception))
+
     def test_browser_file_errors_redact_payload_without_replay(self):
         element = {"target_id": "B", "tab_id": "T", "ref": "file"}
         with self.client("file_error") as computer:
             for method, args in [
                 (computer.browser_set_input_files, {"files": [HERE / "fake_mcp.py"]}),
+                (computer.browser_drop_files, {"files": [HERE / "fake_mcp.py"]}),
                 (computer.browser_download, {"destination_root": HERE}),
             ]:
                 with self.assertRaises(ToolError) as caught:
@@ -389,7 +493,7 @@ class ComputerTests(unittest.TestCase):
                 self.assertEqual(error.message, "")
                 self.assertNotIn(str(HERE), str(error) + str(error.data))
                 self.assertNotIn("private bytes", str(error.data))
-            self.assertEqual(computer.health().data["request"], 4)
+            self.assertEqual(computer.health().data["request"], 5)
 
     def test_browser_drag_rejects_invalid_endpoints_or_deltas_before_dispatch(self):
         with self.client() as computer:
@@ -582,6 +686,16 @@ class LocalAdapterTests(unittest.TestCase):
             self.assertEqual(layout.data["display_topology"]["primary_display_id"], "primary")
             self.assertIsNone(layout.data["screenshot"])
             self.assertIsNone(layout.png)
+            isolated = computer.screenshot(window_id="w")
+            self.assertEqual(isolated.data["metadata"]["capture_scope"], "window")
+            self.assertEqual(isolated.data["metadata"]["capture_window_id"], "w")
+            self.assertTrue(isolated.png and isolated.capture_id)
+            meta = computer.observe(window_id="w", screenshot_scope="window", screenshot_metadata=True)
+            self.assertIsNone(meta.png)
+            self.assertIsNone(meta.capture_id)
+            self.assertEqual(meta.data["screenshot"]["capture_scope"], "window")
+            scoped = computer.observe(window_id="w", screenshot_scope="window", include_screenshot=True)
+            self.assertTrue(scoped.png and scoped.capture_id != isolated.capture_id)
             view = computer.observe(
                 window_id="w", semantic=True, compact=True, include_screenshot=True,
                 query={"text": "Save", "actionable_only": True}, wait_ms=500,

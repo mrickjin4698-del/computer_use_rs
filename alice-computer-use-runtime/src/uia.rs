@@ -4,7 +4,12 @@
 //! RuntimeIds are used only for exact action resolution; no HWND, UIA
 //! interface, RuntimeId, SAFEARRAY, or COM pointer is placed in Core/RPC.
 
-use super::NativeDisplayInfo;
+#[path = "uia/spatial.rs"]
+pub(super) mod spatial;
+#[path = "uia/background.rs"]
+mod strict;
+
+use super::{background::BackgroundTarget, NativeDisplayInfo};
 use alice_computer_use_core::{
     ComputerElement, ComputerError, ComputerSessionId, Coordinate, CoordinateSpace, ElementId,
     PixelTarget, Point, SemanticAction, SemanticActionResult, SemanticActionStatus,
@@ -52,12 +57,30 @@ use windows::{
 
 const CLSID_CUI_AUTOMATION: GUID = GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
 const UIA_E_ELEMENT_NOT_AVAILABLE: u32 = 0x8004_0201;
+// Drop all COM objects before uninitializing the apartment, including
+// early returns from the last pre-dispatch check.
+struct Apartment;
+impl Apartment {
+    fn enter() -> Result<Self, ComputerError> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map(|_| Self)
+            .map_err(|error| uia_error("CoInitializeEx", error))
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 const MAX_TEXT_SUMMARY_UTF16: usize = 4096;
 const MAX_PROPERTY_TEXT_UTF16: usize = 1024;
 const VALUE_VERIFICATION_RETRY_DELAYS_MS: &[u64] = &[25, 75, 150, 250];
 
 #[derive(Default)]
 pub(crate) struct UiaStore {
+    pub(super) virtual_positions: HashMap<ComputerSessionId, spatial::VirtualPointer>,
     sessions: HashMap<ComputerSessionId, SessionState>,
 }
 
@@ -66,6 +89,7 @@ struct SessionState {
     generation: u64,
     current: HashMap<ElementId, UiaElementRecord>,
     snapshot: Vec<ComputerElement>,
+    limits: SemanticObservationLimits,
     observed_window: Option<WindowId>,
 }
 
@@ -81,6 +105,7 @@ struct UiaElementRecord {
     password: bool,
     runtime_id: Vec<i32>,
     hwnd: isize,
+    pid: u32,
     window_id: WindowId,
 }
 
@@ -105,6 +130,7 @@ impl UiaStore {
                 generation: 0,
                 current: HashMap::new(),
                 snapshot: Vec::new(),
+                limits,
                 observed_window: None,
             });
         state.generation = state.generation.saturating_add(1);
@@ -125,6 +151,7 @@ impl UiaStore {
         if let Ok(observation) = &result {
             state.current = current;
             state.snapshot = observation.elements.clone();
+            state.limits = limits;
             state.observed_window = Some(window_id.clone());
         } else {
             state.current.clear();
@@ -304,15 +331,25 @@ impl UiaStore {
         semantic_signature(before) != semantic_signature(&after.elements)
     }
 
-    #[allow(non_upper_case_globals)]
     pub(crate) fn action(
         &mut self,
         display: &NativeDisplayInfo,
         session_id: &ComputerSessionId,
         action: &SemanticAction,
     ) -> Result<SemanticActionResult, ComputerError> {
+        self.guarded_action(display, session_id, action, None)
+    }
+
+    #[allow(non_upper_case_globals)]
+    pub(super) fn guarded_action(
+        &mut self,
+        display: &NativeDisplayInfo,
+        session_id: &ComputerSessionId,
+        action: &SemanticAction,
+        background: Option<&BackgroundTarget>,
+    ) -> Result<SemanticActionResult, ComputerError> {
         let element_id = action.element_id().clone();
-        let (before_generation, record, before_snapshot) = {
+        let (before_generation, record, before_snapshot, limits) = {
             let Some(state) = self.sessions.get(session_id) else {
                 return Ok(action_result(
                     action,
@@ -341,11 +378,21 @@ impl UiaStore {
                     SemanticActionTiming::default(),
                 ));
             };
-            (before_generation, record, state.snapshot.clone())
+            (
+                before_generation,
+                record,
+                state.snapshot.clone(),
+                state.limits,
+            )
         };
 
         let total_started = Instant::now();
         if matches!(action, SemanticAction::Focus { .. }) {
+            if background.is_some() {
+                return Err(super::background::unavailable(
+                    "UIA SetFocus is a foreground operation",
+                ));
+            }
             let target_window = windows::Win32::Foundation::HWND(record.hwnd as *mut _);
             let foreground = unsafe { GetForegroundWindow() };
             if foreground != target_window {
@@ -370,26 +417,11 @@ impl UiaStore {
             }
         }
 
-        let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if com_result.0 < 0 {
-            return Err(ComputerError::CapabilityGap {
-                capability: "semantic_action.uia".into(),
-                detail: format!(
-                    "COM apartment initialization failed: hresult=0x{:08x}",
-                    com_result.0 as u32
-                ),
-            });
-        }
-
+        let _apartment = Apartment::enter()?;
         let resolve_started = Instant::now();
         let automation: IUIAutomation = unsafe {
-            match CoCreateInstance(&CLSID_CUI_AUTOMATION, None, CLSCTX_INPROC_SERVER) {
-                Ok(automation) => automation,
-                Err(error) => {
-                    CoUninitialize();
-                    return Err(uia_action_error("CoCreateInstance(CUIAutomation)", error));
-                }
-            }
+            CoCreateInstance(&CLSID_CUI_AUTOMATION, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| uia_action_error("CoCreateInstance(CUIAutomation)", error))?
         };
         let element = match unsafe {
             resolve_runtime_element(
@@ -401,7 +433,6 @@ impl UiaStore {
             Ok(element) => element,
             Err(error) => {
                 let resolve_micros = resolve_started.elapsed().as_micros();
-                unsafe { CoUninitialize() };
                 return Ok(action_result(
                     action,
                     SemanticActionStatus::ElementUnavailable,
@@ -425,6 +456,19 @@ impl UiaStore {
         let mut verification_micros = 0;
         let mut refresh_micros = 0;
         let mut attempted = false;
+        let mut before_dispatch = || -> Result<(), ComputerError> {
+            if let Some(target) = background {
+                strict::check_element(
+                    target,
+                    &element,
+                    &record,
+                    display,
+                    matches!(action, SemanticAction::ScrollIntoView { .. }),
+                )?;
+            }
+            attempted = true;
+            Ok(())
+        };
         let mut result = match action {
             SemanticAction::Focus { .. } => {
                 if !record.semantic.focusable {
@@ -452,7 +496,7 @@ impl UiaStore {
                         SemanticActionTiming::default(),
                     )
                 } else {
-                    attempted = true;
+                    before_dispatch()?;
                     let action_started = Instant::now();
                     let set_focus = unsafe { element.SetFocus() };
                     action_micros = action_started.elapsed().as_micros();
@@ -537,7 +581,7 @@ impl UiaStore {
                     pattern_acquire_micros = pattern_started.elapsed().as_micros();
                     match pattern {
                         Ok(pattern) => {
-                            attempted = true;
+                            before_dispatch()?;
                             let action_started = Instant::now();
                             let invoked = unsafe { pattern.Invoke() };
                             action_micros = action_started.elapsed().as_micros();
@@ -545,26 +589,53 @@ impl UiaStore {
                                 Ok(()) => {
                                     let refresh_started = Instant::now();
                                     let mut refreshed_elements = HashMap::new();
-                                    let refresh_result = observe_com(
-                                        display,
-                                        windows::Win32::Foundation::HWND(record.hwnd as *mut _),
-                                        session_id,
-                                        &record.window_id,
-                                        SemanticObservationLimits::default(),
-                                        session_nonce(session_id),
-                                        before_generation.saturating_add(1),
-                                        &mut refreshed_elements,
-                                    );
+                                    // Comparing trees collected with different depth or node limits
+                                    // could falsely verify a no-op Invoke on a truncated observation.
+                                    let limits = if background.is_some() {
+                                        limits
+                                    } else {
+                                        SemanticObservationLimits::default()
+                                    };
+                                    let before = semantic_signature(&before_snapshot);
+                                    let mut refresh = || {
+                                        refreshed_elements.clear();
+                                        observe_com(
+                                            display,
+                                            windows::Win32::Foundation::HWND(record.hwnd as *mut _),
+                                            session_id,
+                                            &record.window_id,
+                                            limits,
+                                            session_nonce(session_id),
+                                            before_generation.saturating_add(1),
+                                            &mut refreshed_elements,
+                                        )
+                                        .map(|tree| {
+                                            let changed =
+                                                before != semantic_signature(&tree.elements);
+                                            (tree, changed)
+                                        })
+                                    };
+                                    let mut refresh_result = refresh();
+                                    // An Invoke provider may queue work on the UI thread.
+                                    // Only read again, and only for the same inactive target.
+                                    if let Some(target) = background {
+                                        if matches!(refresh_result, Ok((_, false)))
+                                            && refresh_started.elapsed()
+                                                < Duration::from_millis(120)
+                                        {
+                                            std::thread::sleep(Duration::from_millis(40));
+                                            refresh_result = target.check().and_then(|_| refresh());
+                                        }
+                                    }
                                     refresh_micros = refresh_started.elapsed().as_micros();
                                     match refresh_result {
-                                        Ok(observation) => {
-                                            let changed = semantic_signature(&before_snapshot)
-                                                != semantic_signature(&observation.elements);
+                                        Ok((observation, changed)) => {
                                             self.replace_snapshot(
                                                 session_id,
                                                 refreshed_elements,
                                                 observation.elements,
                                                 before_generation.saturating_add(1),
+                                                limits,
                                             );
                                             action_result(
                                                 action,
@@ -668,7 +739,7 @@ impl UiaStore {
                         Ok(pattern) => {
                             let read_only =
                                 unsafe { pattern.CurrentIsReadOnly().map(|value| value.as_bool()) }
-                                    .unwrap_or(false);
+                                    .unwrap_or(background.is_some());
                             if read_only {
                                 action_result(
                                     action,
@@ -682,7 +753,7 @@ impl UiaStore {
                                     SemanticActionTiming::default(),
                                 )
                             } else {
-                                attempted = true;
+                                before_dispatch()?;
                                 let bstr = BSTR::from(value.as_str());
                                 let action_started = Instant::now();
                                 let set_value = unsafe { pattern.SetValue(&bstr) };
@@ -707,6 +778,7 @@ impl UiaStore {
                                                 &record,
                                                 before_generation,
                                                 &automation,
+                                                background,
                                             ) {
                                                 Ok((
                                                     generation,
@@ -866,7 +938,7 @@ impl UiaStore {
                     pattern_acquire_micros = pattern_started.elapsed().as_micros();
                     match pattern {
                         Ok(pattern) => {
-                            attempted = true;
+                            before_dispatch()?;
                             let action_started = Instant::now();
                             let toggled = unsafe { pattern.Toggle() };
                             action_micros = action_started.elapsed().as_micros();
@@ -884,6 +956,7 @@ impl UiaStore {
                                             &record,
                                             before_generation,
                                             &automation,
+                                            background,
                                         ) {
                                             Ok((generation, fresh_element, fresh_uia_element)) => {
                                                 let fresh_state = unsafe {
@@ -1070,7 +1143,7 @@ impl UiaStore {
                     pattern_acquire_micros = pattern_started.elapsed().as_micros();
                     match pattern {
                         Ok(pattern) => {
-                            attempted = true;
+                            before_dispatch()?;
                             let action_started = Instant::now();
                             let selected = unsafe { pattern.Select() };
                             action_micros = action_started.elapsed().as_micros();
@@ -1081,6 +1154,7 @@ impl UiaStore {
                                     &record,
                                     before_generation,
                                     &automation,
+                                    background,
                                 ) {
                                     Ok((generation, fresh_element, fresh_uia_element)) => {
                                         let fresh_selected = unsafe {
@@ -1199,7 +1273,7 @@ impl UiaStore {
                     pattern_acquire_micros = pattern_started.elapsed().as_micros();
                     match pattern {
                         Ok(pattern) => {
-                            attempted = true;
+                            before_dispatch()?;
                             let action_started = Instant::now();
                             let changed = unsafe {
                                 if expand {
@@ -1216,6 +1290,7 @@ impl UiaStore {
                                     &record,
                                     before_generation,
                                     &automation,
+                                    background,
                                 ) {
                                     Ok((generation, fresh_element, fresh_uia_element)) => {
                                         let fresh_expanded = unsafe {
@@ -1367,7 +1442,7 @@ impl UiaStore {
                                     let read_only = unsafe {
                                         pattern.CurrentIsReadOnly().map(|value| value.as_bool())
                                     }
-                                    .unwrap_or(false);
+                                    .unwrap_or(background.is_some());
                                     if read_only {
                                         action_result(
                                             action,
@@ -1383,7 +1458,18 @@ impl UiaStore {
                                             SemanticActionTiming::default(),
                                         )
                                     } else {
-                                        attempted = true;
+                                        if background.is_some()
+                                            && (record.semantic.range_minimum != Some(minimum)
+                                                || record.semantic.range_maximum != Some(maximum)
+                                                || record.semantic.range_value.is_none()
+                                                || record.semantic.range_value
+                                                    != unsafe { pattern.CurrentValue() }.ok())
+                                        {
+                                            return Err(ComputerError::StaleElement(
+                                                "UIA slider state changed before dispatch".into(),
+                                            ));
+                                        }
+                                        before_dispatch()?;
                                         let action_started = Instant::now();
                                         let set_value = unsafe { pattern.SetValue(*value) };
                                         action_micros = action_started.elapsed().as_micros();
@@ -1394,6 +1480,7 @@ impl UiaStore {
                                                 &record,
                                                 before_generation,
                                                 &automation,
+                                                background,
                                             ) {
                                                 Ok((
                                                     generation,
@@ -1530,7 +1617,7 @@ impl UiaStore {
                     pattern_acquire_micros = pattern_started.elapsed().as_micros();
                     match pattern {
                         Ok(pattern) => {
-                            attempted = true;
+                            before_dispatch()?;
                             let action_started = Instant::now();
                             let scrolled = unsafe { pattern.ScrollIntoView() };
                             action_micros = action_started.elapsed().as_micros();
@@ -1541,6 +1628,7 @@ impl UiaStore {
                                     &record,
                                     before_generation,
                                     &automation,
+                                    background,
                                 ) {
                                     Ok((generation, fresh_element, fresh_uia_element)) => {
                                         let fresh_offscreen = unsafe {
@@ -1617,7 +1705,6 @@ impl UiaStore {
             }
         };
 
-        unsafe { CoUninitialize() };
         let preserves_generation = semantic_action_preserves_generation(
             action,
             result.status,
@@ -1656,6 +1743,7 @@ impl UiaStore {
         record: &UiaElementRecord,
         before_generation: u64,
         automation: &IUIAutomation,
+        background: Option<&BackgroundTarget>,
     ) -> Result<(u64, ComputerElement, IUIAutomationElement), ComputerError> {
         let mut refreshed_elements = HashMap::new();
         // A post-action refresh only needs to resolve and verify the target.
@@ -1755,6 +1843,11 @@ impl UiaStore {
                     "fresh UIA observation lost the target runtime identity".into(),
                 )
             })?;
+        if background.is_some() && fresh_record.runtime_id != record.runtime_id {
+            return Err(ComputerError::StaleElement(
+                "UIA control was replaced after dispatch".into(),
+            ));
+        }
         let fresh_uia_element = unsafe {
             resolve_runtime_element(
                 automation,
@@ -1762,28 +1855,37 @@ impl UiaStore {
                 &fresh_record.runtime_id,
             )?
         };
+        if let Some(target) = background {
+            strict::check_element(target, &fresh_uia_element, fresh_record, display, true)?;
+        }
         self.replace_snapshot(
             session_id,
             refreshed_elements,
             observation.elements,
             generation,
+            SemanticObservationLimits {
+                max_depth: observation.metadata.max_depth,
+                max_elements: observation.metadata.max_elements,
+            },
         );
         Ok((generation, fresh_element, fresh_uia_element))
     }
 
     pub(crate) fn close_session(&mut self, session_id: &ComputerSessionId) {
         self.sessions.remove(session_id);
+        self.virtual_positions.remove(session_id);
     }
 
     pub(crate) fn clear(&mut self) {
         self.sessions.clear();
+        self.virtual_positions.clear();
     }
 
     fn generation(&self, session_id: &ComputerSessionId) -> Option<u64> {
         self.sessions.get(session_id).map(|state| state.generation)
     }
 
-    fn invalidate(&mut self, session_id: &ComputerSessionId) -> Option<u64> {
+    pub(super) fn invalidate(&mut self, session_id: &ComputerSessionId) -> Option<u64> {
         let state = self.sessions.get_mut(session_id)?;
         state.generation = state.generation.saturating_add(1);
         state.current.clear();
@@ -1810,9 +1912,11 @@ impl UiaStore {
         current: HashMap<ElementId, UiaElementRecord>,
         snapshot: Vec<ComputerElement>,
         generation: u64,
+        limits: SemanticObservationLimits,
     ) {
         if let Some(state) = self.sessions.get_mut(session_id) {
             state.current = current;
+            state.limits = limits;
             state.snapshot = snapshot;
             state.generation = generation;
             state.observed_window = state
@@ -2069,19 +2173,13 @@ fn observe_com(
     current: &mut HashMap<ElementId, UiaElementRecord>,
 ) -> Result<SemanticObservation, ComputerError> {
     let uia_init_started = Instant::now();
-    let apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _apartment = Apartment::enter()?;
     let uia_init_micros = uia_init_started.elapsed().as_micros();
-    if apartment.0 < 0 {
-        return Err(ComputerError::CapabilityGap {
-            capability: "semantic_observation.uia".into(),
-            detail: format!(
-                "COM apartment initialization failed: hresult=0x{:08x}",
-                apartment.0 as u32
-            ),
-        });
-    }
-
-    let result = (|| {
+    let mut pid = 0;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid))
+    };
+    {
         let automation: IUIAutomation = unsafe {
             CoCreateInstance(&CLSID_CUI_AUTOMATION, None, CLSCTX_INPROC_SERVER)
                 .map_err(|error| uia_error("CoCreateInstance(CUIAutomation)", error))?
@@ -2130,6 +2228,7 @@ fn observe_com(
                 password: node.password,
                 runtime_id: unsafe { runtime_id(&node.element).unwrap_or_default() },
                 hwnd: hwnd.0 as isize,
+                pid,
                 window_id: window_id.clone(),
             })
             .for_each(|record| {
@@ -2159,9 +2258,7 @@ fn observe_com(
             },
             elements,
         })
-    })();
-    unsafe { CoUninitialize() };
-    result
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2471,6 +2568,7 @@ fn control_type_name(value: i32) -> String {
         value if value == UIA_PaneControlTypeId.0 => "pane",
         value if value == UIA_RadioButtonControlTypeId.0 => "radio_button",
         value if value == UIA_SliderControlTypeId.0 => "slider",
+        value if value == windows::Win32::UI::Accessibility::UIA_ThumbControlTypeId.0 => "thumb",
         value if value == UIA_TabControlTypeId.0 => "tab",
         value if value == UIA_TabItemControlTypeId.0 => "tab_item",
         value if value == UIA_TextControlTypeId.0 => "text",

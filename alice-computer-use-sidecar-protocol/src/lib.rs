@@ -99,6 +99,12 @@ pub struct CapabilityInfo {
 pub struct HealthResult {
     pub ready: bool,
     pub initialized: bool,
+    /// Backend support, independent of the user's current recording permission.
+    #[serde(default)]
+    pub window_capture_supported: bool,
+    /// Old sidecars that reject background_only must not advertise it.
+    #[serde(default)]
+    pub background_only_supported: bool,
     pub session_count: usize,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,15 +129,31 @@ pub struct SessionCleanupResult {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
     pub session_id: ComputerSessionId,
     pub screen_id: Option<ScreenId>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrameCaptureParams {
     pub session_id: ComputerSessionId,
     pub display_id: Option<ScreenId>,
+}
+
+// Separate method so older peers cannot ignore a window selector and capture a display.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFrameCaptureParams {
+    pub session_id: ComputerSessionId,
+    pub window_id: WindowId,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WindowFrameCaptureResult {
+    pub window_id: WindowId,
+    pub metadata: CaptureFrameMetadata,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -481,6 +503,16 @@ mod tests {
             encode_micros: 12,
             transport_bytes: 0,
         }
+    }
+
+    #[test]
+    fn display_and_window_capture_selectors_are_disjoint() {
+        let window = serde_json::json!({"session_id":"s", "window_id":"w"});
+        assert!(serde_json::from_value::<ScreenshotParams>(window.clone()).is_err());
+        assert!(serde_json::from_value::<FrameCaptureParams>(window.clone()).is_err());
+        assert!(serde_json::from_value::<WindowFrameCaptureParams>(window).is_ok());
+        let mixed = serde_json::json!({"session_id":"s", "window_id":"w","display_id":"d"});
+        assert!(serde_json::from_value::<WindowFrameCaptureParams>(mixed).is_err());
     }
 
     #[test]

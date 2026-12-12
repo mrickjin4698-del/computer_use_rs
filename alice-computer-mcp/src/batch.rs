@@ -129,6 +129,7 @@ impl McpServer {
 
     fn run_batch(&self, mut batch: Batch<'_>, results: &mut Vec<Value>) -> Result<Value, Value> {
         let needs_execution = batch.actions.iter().any(action_requires_execution);
+        let mut source_window = None;
         let (session, frame, target) = if needs_execution {
             // Check malformed keyboard/wait actions and global shortcuts before
             // opening a desktop or taking the lease, even in a mixed batch.
@@ -149,7 +150,28 @@ impl McpServer {
                         "window_id does not match the captured target",
                     ));
                 }
+                if source.scope() == CaptureScope::Window {
+                    if batch.mode == ComputerExecutionMode::TakeoverOnly {
+                        return Err(tool_error(
+                            "INVALID_ARGUMENTS",
+                            "Window captures require background input",
+                        ));
+                    }
+                    // A display click here could hit an entirely different app.
+                    batch.mode = ComputerExecutionMode::BackgroundOnly;
+                    source_window = Some(target.clone());
+                }
                 batch.target = Some(target);
+            }
+            if cfg!(windows)
+                && batch.mode == ComputerExecutionMode::BackgroundOnly
+                && batch.needs_frame
+                && source_window.is_none()
+            {
+                return Err(tool_error(
+                    "BACKGROUND_UNAVAILABLE",
+                    "Use a window screenshot capture_id for Windows background pointer input",
+                ));
             }
             let session = self.session()?;
             let lease = self
@@ -177,10 +199,14 @@ impl McpServer {
                 Some(session) => session,
                 None => self.session()?,
             };
-            let screen = batch
-                .capture_id
-                .and_then(|_| frame.as_ref().map(|frame| frame.display_id.clone()));
-            Some(self.capture_encoded_frame(&session, screen, target.as_ref())?)
+            Some(if let Some(window) = source_window {
+                self.capture_encoded_window(&session, &window)?
+            } else {
+                let screen = batch
+                    .capture_id
+                    .and_then(|_| frame.as_ref().map(|frame| frame.display_id.clone()));
+                self.capture_encoded_frame(&session, screen, target.as_ref())?
+            })
         } else {
             None
         };
@@ -403,6 +429,34 @@ mod tests {
         assert_eq!(
             response["structuredContent"]["error"]["code"],
             "STALE_CAPTURE"
+        );
+        assert!(server.session.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_background_never_opens_a_display_or_global_input_path() {
+        let server = McpServer::new("missing-test-sidecar".into());
+        for step in [
+            json!({"type":"click","x":4,"y":5}),
+            json!({"type":"move","x":4,"y":5}),
+            json!({"type":"type","text":"test"}),
+            json!({"type":"keypress","keys":["A"]}),
+        ] {
+            let result = server.computer_use(json!({
+                "execution_mode":"background_only","window_id":"inactive","actions":[step]
+            }));
+            assert_eq!(
+                result["structuredContent"]["error"]["code"],
+                "BACKGROUND_UNAVAILABLE"
+            );
+        }
+        let result = server.execute(json!({
+            "execution_mode":"background_only","intent":{"operation":"focus","element_id":"e"}
+        }));
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "BACKGROUND_UNAVAILABLE"
         );
         assert!(server.session.lock().unwrap().is_none());
     }

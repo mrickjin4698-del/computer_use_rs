@@ -237,8 +237,9 @@ Always pass all three IDs to bind native input. `click` accepts them together
 with a desktop `capture_id`. Use coordinates from that desktop PNG. Browser
 screenshots use a different coordinate space. A binding requires a real input
 action and a unique native window for the browser process. If selection or
-window identity changes, inspect again before continuing. Background-only
-execution depends on native macOS support.
+window identity changes, inspect again before continuing. On Windows, this
+native Tab key requires foreground input. Use browser actions for background
+keyboard input.
 
 ### Reconnect explicitly
 
@@ -249,12 +250,13 @@ browser and endpoint. Replace all old IDs with the new `ready.target_id` and
 selected tab from `ready.tabs`. Take a fresh snapshot to verify the page and
 obtain new refs. The SDK never reconnects or replays input automatically.
 
-### Select files and download
+### Select, drop and download files
 
-Both operations require an isolated browser. Before starting the client,
-the host enables each direction separately with `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT`
-or `ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT`. Use absolute paths inside the
-respective approved directories. The adapter enforces those boundaries.
+File transfers require an isolated browser. Before starting the client, the
+host grants directories independently with `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT`
+for file inputs, `ALICE_COMPUTER_BROWSER_DROP_ROOT` for drop zones and
+`ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT` for downloads. Use absolute paths
+inside the respective approved directories.
 
 For an input with the `upload` action, select 1–32 files. Select more than
 one only if `multiple` is true. The page can read the selected files.
@@ -265,6 +267,23 @@ const selected = await client.browserSetInputFiles({
 });
 const count = selected.data.file_count;
 ```
+
+To drop files, review the site and choose one `drop_files` ref from a fresh
+top-level snapshot. The receiving page can read 1–32 file copies immediately.
+The example assumes one reviewed drop zone named `Drop reports` and an absolute
+path `approvedDropFile` under the drop root.
+
+```ts
+const refs = (await client.getBrowserState(page)).data.snapshot.refs;
+const zones = refs.filter(r => r.name === "Drop reports" && r.actions.includes("drop_files"));
+if (zones.length !== 1) throw new Error("Expected exactly one reviewed drop zone");
+const dropped = await client.browserDropFiles({ ...page, ref: zones[0]!.ref, files: [approvedDropFile] });
+const fileCount = dropped.data.file_count;
+const after = await client.getBrowserState(page);
+```
+
+`effect: "dispatched"` confirms event dispatch. Check the page for acceptance
+before continuing. Avoid replaying the drop or falling back to a file input.
 
 Take a fresh snapshot and review the link before using its `download` ref.
 Only same-origin `a[download]` links in the main document qualify.
@@ -296,8 +315,9 @@ await client.browserPointer({
 });
 ```
 
-This gesture sends trusted mouse and pointer events. Pages requiring native
-HTML drag-and-drop `DataTransfer` may ignore it. Verify the result on the page.
+This gesture sends trusted mouse and pointer events. Chromium tests include
+page-defined Unicode text passed via HTML `DataTransfer` in a background tab.
+Verify the result on the page. Use `browserDropFiles` for local files.
 
 ### Handle page dialogs
 
@@ -332,7 +352,17 @@ receives your answer. Avoid secrets. Inspect again if the ID expires.
   metadata, and `include_screenshot:true` also returns the PNG.
 - `validate({window_id, element_id})` checks either or both current references.
 - `screenshot({screen_id})` captures a display. `observe({include_screenshot:true})`
-  captures the entire primary display even when semantic reads are scoped.
+  defaults to the entire primary display even when semantic reads are scoped.
+- On macOS and Windows, `screenshot({window_id})` isolates that window, even when
+  covered. For a semantic tree with a window PNG, use
+  `observe({window_id, semantic:true, screenshot_scope:"window", include_screenshot:true})`.
+  The SDK checks adapter support before sending a window capture request.
+  The backend advertises `window_capture_supported` via `health()`. Individual
+  windows and permissions can still restrict access. macOS requires Screen
+  Recording permission. Windows uses Windows Graphics Capture (Windows 10
+  version 1903 or newer) with Direct3D 11 and per-monitor DPI awareness.
+  Keep the window visible and unminimized. A failed window request never
+  falls back to display capture.
 - `act(actions, options)` sends one batch of 1–64 actions. `execute(intent, options)`
   submits one explicit intent, such as `{operation:"invoke", element_id}`.
   Both can change your desktop. The local MCP adapter defaults to autonomous execution.
@@ -353,11 +383,33 @@ Tool results expose the structured reply as `data`, decoded PNG bytes as
 pixels use `computer.click(x, y, { capture_id })` or pass the ID to `act`
 with exactly one pointer action. The latest ID is session-bound, expires after
 60 seconds and can be consumed by a failed attempt. Observe again if rejected.
+For a window PNG, check `capture_scope === "window"` and `capture_window_id`
+in `data.metadata` or `data.screenshot`. Its `capture_id` enforces
+`background_only`, uses the PNG's pixel coordinates and keeps the follow-up
+image scoped to the source window. Never substitute a display image if the
+window could not be captured.
 
-`connect({executionMode:"background_only"})` refuses takeover on macOS.
-The default `background_preferred` can fall back to foreground input.
+`connect({executionMode:"background_only"})` refuses takeover on macOS and
+Windows. The default `background_preferred` uses foreground input on Windows
+and can fall back to foreground input on macOS.
 `takeover_only` requires the foreground. Each action call can explicitly
 override the session setting via `execution_mode`.
+
+`(await computer.health()).data.background_only_supported` reports backend support.
+For strict Windows actions, select a visible, enabled, non-minimized window
+owned by a process other than the foreground app. For each pointer action,
+pass the latest window PNG's `capture_id` and use that image's pixel
+coordinates. A window ID alone or a display capture cannot bind the action.
+UI Automation element actions and file delivery do not need a `capture_id`.
+
+A click requires a supported control pattern. Scrolling requires a scrollable
+control. A drag can adjust a supported slider. For editable controls, use
+`set_value` with an element ID. Moving the virtual pointer leaves the system
+cursor in place. Subsequent window PNGs show the virtual pointer only in
+the same session while the window, owning process, position and size match.
+
+Unsupported actions, including raw keystrokes, fail without foreground input.
+An app may still change focus itself. Inspect the result before continuing.
 
 Requests run in order with a 45-second timeout per dispatched request
 (`timeoutMs`). The SDK never retries. Inspect `ToolError.code`, `actions`,
@@ -365,6 +417,79 @@ Requests run in order with a 45-second timeout per dispatched request
 `ToolError.data` may contain private desktop content. A lost response closes
 the connection and cancels queued work. A `TransportError` with
 `outcome_unknown` means input may already have been delivered.
+
+## Send file copies to a running Windows app
+
+Both methods require the target process to register and poll
+[`WindowsFileReceiver`](../../alice-computer-use-runtime/examples/windows_background_fixture.rs)
+on the window's UI thread with the trusted sidecar executable path. Select a
+window of an inactive app. Before starting the driver, set these grants.
+
+- `ALICE_COMPUTER_DESKTOP_FILE_ROOT` selects the approved directory. Supply
+  1–32 absolute file paths under it.
+- `ALICE_COMPUTER_DESKTOP_DROP_PIPE` must match the local receiver name for
+  both actions. Use 1–128 ASCII letters, digits, underscores or hyphens,
+  without a pipe path prefix.
+- `ALICE_COMPUTER_DESKTOP_OPEN_APP` enables opening files for the specified
+  absolute path to the target `.exe`. The receiver must also enable opening.
+
+Choose one action. For a drop, aim at the registered control in physical
+pixels from the top-left of the entire window, including its frame and title
+bar. Window PNG coordinates work directly.
+
+```ts
+const files = [String.raw`C:\approved\report.txt`];
+const dropped = await computer.dropFiles({ window_id, files, x: 120, y: 85 });
+// To open a document instead, use await computer.openFiles({ window_id, files }).
+```
+
+The SDK only sends background requests and never retries. The receiver gets
+temporary copies without moving the mouse or using the system clipboard.
+Keep the session open until the receiver finishes reading. A verified drop
+confirms acceptance by the control. Opening only confirms dispatch, so
+`verification.verified` stays false. Check the receiver if the outcome is
+unknown.
+
+## Send file copies to a running macOS app
+
+The host must set `ALICE_COMPUTER_DESKTOP_FILE_ROOT` before starting the driver.
+Use 1–32 absolute paths under that directory. Select a window from
+`await computer.observe()` whose app is running in the background. Both methods deny
+foreground fallback, regardless of the connection default. The receiver gets
+temporary copies. Keep the session open until the app finishes reading them.
+
+For example, with `/approved` as the authorized root, ask the window's owner to
+open a document. This requires the [macOS helper](../../macos-native-helper/README.md)
+and a single running instance of a bundled app that supports the file type.
+Set `ALICE_COMPUTER_DESKTOP_OPEN_APP` to the absolute path of its `.app`
+bundle before starting the driver. Leave it unset to disable opening.
+
+```ts
+const opened = await computer.openFiles({ window_id, files: ["/approved/report.txt"] });
+console.log(opened.data.verification.detail);
+```
+
+The helper uses `NSWorkspace.OpenConfiguration` with activation disabled.
+The app chooses where to open the document and may change focus itself.
+`verification.verified` is `false` because success confirms dispatch only.
+
+For a specific control, the app must [register an AppKit view](../../macos-native-helper/README.md#register-a-drop-view)
+with `AliceFileDrop`. Set `ALICE_COMPUTER_DESKTOP_DROP_SOCKET` to that receiver's
+socket. Use macOS points from the top-left of the entire window, including the
+title bar. For a window PNG, divide each pixel coordinate by its corresponding
+`pixel_to_desktop_scale` component.
+
+```ts
+const dropped = await computer.dropFiles({
+  window_id, files: ["/approved/report.txt"], x: 120, y: 85.5,
+});
+console.log(dropped.data.verification.verified);
+```
+
+`true` confirms that the view accepted the copy. Import may still be in progress.
+The receiver uses a private named drag pasteboard, leaving the general clipboard
+and mouse untouched. The SDK omits file paths from receipts and never retries.
+If `outcome_unknown` is true, check the receiver before acting again.
 
 ## Tests
 

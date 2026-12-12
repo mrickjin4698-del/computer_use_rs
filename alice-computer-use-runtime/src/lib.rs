@@ -68,6 +68,17 @@ pub trait ComputerBackend: Send + Sync + 'static {
         session: &ComputerSessionId,
         screen: &ScreenId,
     ) -> Result<Screenshot, ComputerError>;
+    /// Capture only this window, even when covered. Never substitute display pixels.
+    async fn capture_window_frame(
+        &mut self,
+        _session: &ComputerSessionId,
+        _window: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        Err(ComputerError::Unsupported {
+            capability: "window_capture".into(),
+            detail: "backend does not support isolated window capture".into(),
+        })
+    }
     /// Capture raw BGRA8 pixels into a backend-owned session-scoped frame.
     /// Consumers must call `encode_frame` when image bytes are actually
     /// needed; observation itself must not imply PNG encoding.
@@ -391,6 +402,18 @@ impl<B: ComputerBackend> ComputerSession<B> {
         self.backend.lock().await.screenshot(&self.id, screen).await
     }
 
+    pub async fn capture_window_frame(
+        &self,
+        window: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        self.ensure_open()?;
+        self.backend
+            .lock()
+            .await
+            .capture_window_frame(&self.id, window)
+            .await
+    }
+
     pub async fn capture_frame(
         &self,
         screen: &ScreenId,
@@ -551,9 +574,14 @@ impl<B: ComputerBackend> ComputerSession<B> {
 #[cfg(windows)]
 mod win_native;
 
+#[cfg(all(test, not(windows)))]
+#[path = "uia/spatial.rs"]
+mod windows_spatial_tests;
+
 #[cfg(windows)]
 pub use win_native::{
-    NativeCaptureProfile, NativeDisplayInfo, NativeFrameStoreStats, NativePngMode, WinNativeBackend,
+    NativeCaptureProfile, NativeDisplayInfo, NativeFrameStoreStats, NativePngMode,
+    WinNativeBackend, WindowsFileReceiver,
 };
 
 #[cfg(target_os = "macos")]

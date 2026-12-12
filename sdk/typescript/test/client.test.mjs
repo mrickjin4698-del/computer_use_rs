@@ -46,6 +46,73 @@ test("one session, typed tool options, PNG bytes and capture binding", async t =
   await assert.rejects(client.health(), TransportError);
 });
 
+for (const [scenario, backend] of [["ok", "mac-native"], ["desktop_win", "win-native"]]) {
+  test(`desktop file actions force background delivery and expose the confirmed ${backend} route`, async t => {
+    const client = await Computer.connect({
+      mcpPath: process.execPath, mcpArgs: [mock, scenario], executionMode: "takeover_only",
+    });
+    t.after(() => client.close());
+    const files = [mock];
+    const opened = await client.openFiles({ window_id: "desk", files });
+    const dropped = await client.dropFiles({ window_id: "desk", files: Array(32).fill(mock), x: 0, y: 17.5 });
+    for (const [result, operation, verified] of [[opened, "open_files", false], [dropped, "drop_files", true]]) {
+      assert.deepEqual(result, { data: { final_outcome: "performed", fallback_used: false,
+        verification: { detail: `backend=${backend}; route=background_${operation}`, verified } } });
+    }
+    assert.equal((await client.health()).data.calls, 3);
+  });
+}
+
+test("desktop files reject missing targets, bad paths, counts and points before dispatch", async t => {
+  const client = await connect(t);
+  for (const files of [[], Array(33).fill(mock), "private", ["private"], [mock + "\0"], Array(1)]) {
+    await assert.rejects(client.openFiles({ window_id: "desk", files }), e => !String(e).includes("private"));
+  }
+  await assert.rejects(client.openFiles({ window_id: " ", files: [mock] }), TypeError);
+  for (const y of [true, -1, NaN, Infinity, "private", undefined]) {
+    await assert.rejects(client.dropFiles({ window_id: "desk", files: [mock], x: 0, y }), RangeError);
+  }
+  assert.equal((await client.health()).data.calls, 1);
+});
+
+test("desktop files redact replies, reject unexpected delivery and never replay", async t => {
+  const client = await connect(t, "desktop_file_error");
+  const args = { window_id: "desk", files: [mock] };
+  for (const send of [() => client.openFiles(args), () => client.dropFiles({ ...args, x: 0, y: 17.5 })]) {
+    await assert.rejects(send(), e => {
+      assert.ok(e instanceof ToolError && e.outcome_unknown && !e.retryable);
+      const text = String(e) + JSON.stringify(e.data);
+      assert.ok(!text.includes("private") && !text.includes(mock));
+      return true;
+    });
+  }
+  assert.equal((await client.health()).data.calls, 3);
+  for (const scenario of ["desktop_bad_route", "desktop_unverified", "desktop_fallback",
+    "desktop_win_wrong_operation", "desktop_win_suffix"]) {
+    const other = await connect(t, scenario);
+    await assert.rejects(other.dropFiles({ ...args, x: 0, y: 17.5 }),
+      e => e instanceof TransportError && e.outcome_unknown && !String(e).includes("private"));
+  }
+});
+
+test("refuse ambiguous and unconfirmed window images", async t => {
+  const client = await connect(t);
+  await assert.rejects(client.screenshot({ window_id: " " }), TypeError);
+  await assert.rejects(client.screenshot({ window_id: undefined }), TypeError);
+  await assert.rejects(client.screenshot({ window_id: "w", screen_id: "d" }), TypeError);
+  await assert.rejects(client.observe({ screenshot_scope: "window", include_screenshot: true }), TypeError);
+  await assert.rejects(client.observe({ screenshot_scope: "window", window_id: "w" }), TypeError);
+  await assert.rejects(client.screenshot({ window_id: "w" }), TransportError);
+});
+
+test("legacy peers never receive a window capture request", async t => {
+  const client = await connect(t, "legacy");
+  await assert.rejects(client.screenshot({ window_id: "w" }), { code: "UNSUPPORTED" });
+  await assert.rejects(client.observe({ window_id: "w", screenshot_scope: "window", include_screenshot: true }),
+    { code: "UNSUPPORTED" });
+  assert.equal((await client.health()).data.calls, 1);
+});
+
 test("isolated browser passes exact arguments and returns tab PNG without desktop capture ID", async t => {
   const client = await connect(t);
   const { data: ready } = await client.browserPrepare({ allow_launch: true });
@@ -426,11 +493,27 @@ test("file dispatch exposes only metadata and snapshots caller arguments", async
   });
 });
 
+test("dropping files uses its own action and snapshots caller arguments", async t => {
+  const client = await connect(t, "drop");
+  const page = { target_id: "B", tab_id: "T" };
+  const snapshot = (await client.getBrowserState(page)).data.snapshot;
+  const zone = snapshot.refs.find(r => r.actions.includes("drop_files"));
+  const files = Array.from({ length: 32 }, (_, i) => destination_root + "sample-" + i + ".txt");
+  const options = { ...page, ref: zone.ref, files };
+  const pending = client.browserDropFiles(options);
+  files.length = 0;
+  options.tab_id = "other";
+  assert.deepEqual(await pending, { data: { ...page, effect: "dispatched", file_count: 32 } });
+  assert.equal((await client.health()).data.calls, 3);
+});
+
 test("invalid file paths and counts fail before dispatch", async t => {
   const client = await connect(t);
   for (const files of [[], Array(33).fill(mock), ["private"], [mock + "\0private"], mock, Array(1)]) {
-    await assert.rejects(client.browserSetInputFiles({ ...fileElement, files }),
-      error => !String(error).includes("private") && (error instanceof RangeError || error instanceof TypeError));
+    for (const action of ["browserSetInputFiles", "browserDropFiles"]) {
+      await assert.rejects(client[action]({ ...fileElement, files }),
+        error => !String(error).includes("private") && (error instanceof RangeError || error instanceof TypeError));
+    }
   }
   await assert.rejects(client.browserDownload({ ...fileElement, destination_root: "relative" }), TypeError);
   assert.equal((await client.health()).data.calls, 1);
@@ -446,10 +529,19 @@ test("wrong browser file binding, count or download metadata leaves outcome unkn
   }
 });
 
+test("dropping files with an unconfirmed page or count leaves outcome unknown", async t => {
+  for (const scenario of ["wrong_target", "wrong_tab", "wrong_count", "file_unknown"]) {
+    const client = await connect(t, scenario);
+    await assert.rejects(client.browserDropFiles({ ...fileElement, files: [mock] }),
+      e => e instanceof TransportError && e.outcome_unknown && !String(e).includes(mock));
+  }
+});
+
 test("browser file errors never replay or echo sensitive payloads", async t => {
   const client = await connect(t, "file_error");
   for (const action of [
     () => client.browserSetInputFiles({ ...fileElement, files: [mock] }),
+    () => client.browserDropFiles({ ...fileElement, files: [mock] }),
     () => client.browserDownload({ ...fileElement, destination_root }),
   ]) {
     await assert.rejects(action(), error => {
@@ -460,7 +552,7 @@ test("browser file errors never replay or echo sensitive payloads", async t => {
       return true;
     });
   }
-  assert.equal((await client.health()).data.calls, 3);
+  assert.equal((await client.health()).data.calls, 4);
 });
 
 test("browser validates launch consent, tab selection and snapshot limits before dispatch", async t => {
@@ -560,6 +652,17 @@ test("Rust fixture returns compact semantics, PNG and a one-use capture", { skip
   assert.equal(layout.data.display_topology.primary_display_id, "primary");
   assert.equal(layout.data.screenshot, null);
   assert.equal(layout.png, undefined);
+  const isolated = await client.screenshot({ window_id: "w" });
+  assert.equal(isolated.data.metadata.capture_scope, "window");
+  assert.equal(isolated.data.metadata.capture_window_id, "w");
+  assert.ok(isolated.png && isolated.capture_id);
+  const scope = { window_id: "w", screenshot_scope: "window" };
+  const meta = await client.observe({ ...scope, screenshot_metadata: true });
+  assert.equal(meta.data.screenshot.capture_scope, "window");
+  assert.equal(meta.png, undefined);
+  assert.equal(meta.capture_id, undefined);
+  const scoped = await client.observe({ ...scope, include_screenshot: true });
+  assert.ok(scoped.png && scoped.capture_id !== isolated.capture_id);
   const { data, png, capture_id } = await client.observe({
     window_id: "w", semantic: true, compact: true, include_screenshot: true,
     query: { text: "Save", actionable_only: true }, wait_ms: 500,

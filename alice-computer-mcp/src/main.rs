@@ -26,7 +26,7 @@ use alice_computer_use_runtime::WinNativeBackend;
 use alice_computer_use_sidecar_client::{
     ComputerHostService, ComputerHostServiceConfig, ComputerHostServiceState,
 };
-use capture::{CaptureBinding, EncodedFrame};
+use capture::{CaptureBinding, CaptureScope, EncodedFrame};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -208,7 +208,8 @@ impl McpServer {
                     "session_count": health.session_count,
                     "sidecar_pid": health.pid,
                     "input_monitor_available": self.broker.input_activity_monitor_available(),
-                    "background_only_supported": cfg!(target_os = "macos"),
+                    "background_only_supported": health.background_only_supported,
+                    "window_capture_supported": health.window_capture_supported,
                     "approval_profile": self.profile,
                     "session_open": self
                         .session
@@ -250,6 +251,10 @@ impl McpServer {
             Err(error) => return error,
         };
         let intent = match operation.as_str() {
+            "open_files" | "drop_files" => match file_intent(intent, &operation) {
+                Ok(intent) => intent,
+                Err(error) => return error,
+            },
             "focus_window" => {
                 let target_window_id = match string_field(intent, "target_window_id") {
                     Ok(value) => WindowId::new(value),
@@ -390,6 +395,9 @@ impl McpServer {
             fallback_policy,
             execution_mode,
         };
+        if let Err(error) = request.validate_file_delivery() {
+            return tool_error("INVALID_ARGUMENTS", error.to_string());
+        }
         if let Err(error) = check_execution_mode(&request) {
             return error;
         }
@@ -437,19 +445,37 @@ impl McpServer {
     }
 
     fn screenshot(&self, arguments: Value) -> Value {
-        let args = match ObjectArgs::new(arguments) {
-            Ok(args) => args,
-            Err(error) => return error,
-        };
-        let screen_id = match args.optional_string("screen_id") {
-            Ok(value) => value.map(alice_computer_use_core::ScreenId::new),
-            Err(error) => return error,
-        };
-        let session = match self.session() {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        match self.capture_encoded_frame(&session, screen_id, None) {
+        let result = ObjectArgs::new(arguments).and_then(|args| {
+            let selector = |key| {
+                args.value
+                    .get(key)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .ok_or_else(|| {
+                                tool_error(
+                                    "INVALID_ARGUMENTS",
+                                    format!("{key} must be a non-empty string"),
+                                )
+                            })
+                    })
+                    .transpose()
+            };
+            match (selector("screen_id")?, selector("window_id")?) {
+                (Some(_), Some(_)) => Err(tool_error(
+                    "INVALID_ARGUMENTS",
+                    "Choose either window_id or screen_id",
+                )),
+                (None, Some(id)) => {
+                    self.capture_encoded_window(&self.session()?, &WindowId::new(id))
+                }
+                (screen, None) => {
+                    self.capture_encoded_frame(&self.session()?, screen.map(Into::into), None)
+                }
+            }
+        });
+        match result {
             Ok(output) => tool_success_with_image(
                 json!({ "metadata": output.metadata }),
                 output.metadata.to_string(),
@@ -735,6 +761,42 @@ fn string_field(object: &Map<String, Value>, name: &str) -> Result<String, Value
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| tool_error("INVALID_ARGUMENTS", format!("intent.{name} is required")))
+}
+
+fn file_intent(
+    intent: &Map<String, Value>,
+    operation: &str,
+) -> Result<ComputerExecutionIntent, Value> {
+    use alice_computer_use_core::FileDestination;
+    let invalid = || {
+        tool_error(
+            "INVALID_ARGUMENTS",
+            "Expected a window, 1–32 absolute file paths and x/y only for a drop",
+        )
+    };
+    let window = string_field(intent, "target_window_id")?;
+    let files = intent
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|values| (1..=32).contains(&values.len()))
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    let destination = match operation {
+        "open_files" if intent.len() == 3 => FileDestination::OpenDocuments,
+        "drop_files" if intent.len() == 5 => FileDestination::DropAt(Point {
+            x: number_field(intent, "x")?,
+            y: number_field(intent, "y")?,
+        }),
+        _ => return Err(invalid()),
+    };
+    Ok(ComputerExecutionIntent::Pixel {
+        action: ComputerAction::DeliverFiles { files, destination },
+        target_window_id: Some(WindowId::new(window)),
+        target_application: None,
+    })
 }
 
 fn number_field(object: &Map<String, Value>, name: &str) -> Result<f64, Value> {
@@ -1025,7 +1087,7 @@ fn batch_execution_request(
 }
 
 fn background_execution_enabled(mode: ComputerExecutionMode) -> bool {
-    cfg!(target_os = "macos") && mode.allows_background()
+    mode.uses_native_background()
 }
 
 fn clear_window_target(action: ComputerAction) -> ComputerAction {
@@ -1067,6 +1129,18 @@ fn action_changes_foreground(action: &ComputerAction) -> bool {
 }
 
 fn check_execution_mode(request: &ComputerExecutionRequest) -> Result<(), Value> {
+    if cfg!(windows)
+        && request.execution_mode == ComputerExecutionMode::BackgroundOnly
+        && matches!(
+            request.intent,
+            ComputerExecutionIntent::Semantic(SemanticAction::Focus { .. })
+        )
+    {
+        return Err(tool_error(
+            "BACKGROUND_UNAVAILABLE",
+            "Windows background actions cannot change keyboard focus",
+        ));
+    }
     let action = match &request.intent {
         ComputerExecutionIntent::Pixel { action, .. } => Some(action),
         ComputerExecutionIntent::Semantic(_) => None,
@@ -1079,13 +1153,19 @@ fn check_background_action(
     action: Option<&ComputerAction>,
 ) -> Result<(), Value> {
     if mode == ComputerExecutionMode::BackgroundOnly {
-        if !cfg!(target_os = "macos") {
+        if !mode.uses_native_background() {
             return Err(tool_error(
                 "BACKGROUND_UNAVAILABLE",
                 "This backend has no background input provider",
             ));
         }
-        if action.is_some_and(|action| !action.is_background_candidate()) {
+        if action.is_some_and(|action| {
+            if cfg!(windows) {
+                !action.is_windows_background_candidate()
+            } else {
+                !action.is_background_candidate()
+            }
+        }) {
             return Err(tool_error(
                 "BACKGROUND_UNAVAILABLE",
                 "This action requires foreground input",
@@ -1331,6 +1411,7 @@ fn action_type_name(action: &ComputerAction) -> &'static str {
         ComputerAction::RightClick { .. } => "click",
         ComputerAction::MovePointer { .. } => "move",
         ComputerAction::Drag { .. } => "drag",
+        ComputerAction::DeliverFiles { .. } => "deliver_files",
         ComputerAction::Scroll { .. } => "scroll",
         ComputerAction::TypeText { .. } => "type",
         ComputerAction::KeyPress { .. } | ComputerAction::Hotkey { .. } => "keypress",
@@ -1398,7 +1479,11 @@ fn initialize_result(params: Option<&Value>) -> Value {
     };
     json!({
         "protocolVersion": protocol,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            // Protocol support only. The sidecar reports platform support via health.
+            "experimental": { "alice/windowCapture": {} }
+        },
         "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
     })
 }
@@ -1499,7 +1584,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_definition(
             "computer_observe",
-            "Enumerate windows. With window_id, optionally include the semantic tree. include_screenshot encodes the same primary display frame as a PNG, including the whole desktop on that display.",
+            "Enumerate windows and optionally inspect a semantic tree. Screenshots include the whole primary display unless screenshot_scope is window.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1518,8 +1603,9 @@ fn build_tool_definitions() -> Vec<Value> {
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "With query, poll for a match within this budget. Default one read. Timeout returns an empty result and query.timed_out=true." },
                     "capabilities": { "type": "boolean", "default": false, "description": "Read-only application capability profile for the scoped window." },
                     "display_metadata": { "type": "boolean", "default": false, "description": "List displays, their geometry and topology without taking a screenshot." },
-                    "screenshot_metadata": { "type": "boolean", "default": false, "description": "Capture the primary display and return frame metadata without a PNG." },
-                    "include_screenshot": { "type": "boolean", "default": false, "description": "Return the primary display PNG with metadata and a one-use capture_id when a target exists." },
+                    "screenshot_scope": { "type": "string", "enum": ["display","window"], "default": "display", "description": "Window scope requires window_id and a screenshot request. Capture only that window even when covered, subject to OS support." },
+                    "screenshot_metadata": { "type": "boolean", "default": false, "description": "Capture frame metadata without encoding a PNG." },
+                    "include_screenshot": { "type": "boolean", "default": false, "description": "Return a PNG with metadata and a one-use capture_id when a target exists." },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "default": 6 },
                     "max_elements": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 256 }
                 },
@@ -1537,7 +1623,11 @@ fn build_tool_definitions() -> Vec<Value> {
                         "type": "object",
                         "required": ["operation"],
                         "properties": {
-                            "operation": { "type": "string", "enum": ["focus_window", "focus", "invoke", "set_value", "toggle", "select", "expand", "collapse", "set_range_value", "scroll_into_view", "mouse_down", "mouse_up", "middle_click", "triple_click", "modifier_click", "key_down", "key_up", "hold_key"] },
+                            "operation": { "type": "string", "enum": ["open_files", "drop_files", "focus_window", "focus", "invoke", "set_value", "toggle", "select", "expand", "collapse", "set_range_value", "scroll_into_view", "mouse_down", "mouse_up", "middle_click", "triple_click", "modifier_click", "key_down", "key_up", "hold_key"] },
+                            "files": {"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096},
+                                "description":"Host-approved absolute paths. Require background_only and a target_window_id. open_files requires a separately authorized app that may activate itself. drop_files requires a registered receiver and window-relative x/y. Windows uses physical pixels, macOS uses points. Never replay."},
+                            "x": {"type":"number","minimum":0,"description":"drop_files only. Distance right of window left edge."},
+                            "y": {"type":"number","minimum":0,"description":"drop_files only. Distance below window top edge."},
                             "element_id": { "type": "string", "description": "Opaque generation-scoped element id for semantic actions." },
                             "value": { "description": "String for set_value; number for set_range_value." },
                             "target_window_id": { "type": "string", "description": "Opaque session-scoped window id for pixel/input actions." },
@@ -1551,7 +1641,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     },
                     "strategy": { "type": "string", "enum": ["semantic_only", "pixel_only", "prefer_semantic", "prefer_pixel"], "default": "prefer_semantic" },
                     "fallback_policy": { "type": "string", "enum": ["allow", "deny", "require_explicit"], "default": "deny" },
-                    "execution_mode": { "type": "string", "enum": ["background_preferred", "background_only", "takeover_only"], "default": "background_preferred", "description": "Use background_only to refuse activation and global input. macOS only." }
+                    "execution_mode": { "type": "string", "enum": ["background_preferred", "background_only", "takeover_only"], "default": "background_preferred", "description": "Use background_only to refuse driver activation and global input. On Windows use a supported UI Automation element or a registered file receiver." }
                 },
                 "additionalProperties": false
             }),
@@ -1577,7 +1667,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     },
                     "capture_id": {
                         "type": "string", "minLength": 1,
-                        "description": "For one pointer action, use the latest PNG's coordinates on its actual display. Consumed once, expires after 60s. Observe again if rejected."
+                        "description": "For one pointer action, use the latest PNG's pixels. Window captures enforce background_only and keep the result image window-scoped. Consumed once, expires after 60s."
                     },
                     "include_screenshot": {
                         "type": "boolean",
@@ -1592,7 +1682,7 @@ fn build_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": ["background_preferred", "background_only", "takeover_only"],
                         "default": "background_preferred",
-                        "description": "On macOS, background_only refuses global input and takeover. takeover_only requires the foreground."
+                        "description": "background_only refuses global input and takeover. Windows strict pointer actions require capture_id from an inactive window screenshot. For text use set_value on an editable element. takeover_only requires the foreground."
                     },
                     "actions": actions
                 },
@@ -1601,10 +1691,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_definition(
             "computer_screenshot",
-            "Capture a display PNG. Use metadata.capture_id for one pointer action targeting the observed active window.",
+            "Capture a display PNG or pass window_id for isolated window pixels even when covered. Use metadata.capture_id for one pointer action in that image.",
             json!({
                 "type": "object",
-                "properties": { "screen_id": { "type": "string" } },
+                "properties": {
+                    "screen_id": { "type": "string", "minLength": 1 },
+                    "window_id": { "type": "string", "minLength": 1 }
+                },
+                "not": { "required": ["screen_id", "window_id"] },
                 "additionalProperties": false
             }),
         ),
@@ -1692,6 +1786,20 @@ fn execution_tool_result(
         && result.final_outcome == ComputerExecutionOutcome::Unsupported
     {
         structured["error"] = json!({"code":"BACKGROUND_UNAVAILABLE", "message":result.explanation, "retryable":false});
+    } else if is_error
+        && matches!(
+            &result.requested_intent,
+            ComputerExecutionIntent::Pixel {
+                action: ComputerAction::DeliverFiles { .. },
+                ..
+            }
+        )
+    {
+        let unknown = result.final_outcome == ComputerExecutionOutcome::OutcomeUnknown;
+        structured["error"] = json!({
+            "code": if unknown { "FILE_DELIVERY_UNKNOWN" } else { "FILE_DELIVERY_FAILED" },
+            "message":result.explanation,"retryable":false,"outcome_unknown":unknown
+        });
     }
     json!({
         "content": [{ "type": "text", "text": result.explanation }],
@@ -1745,6 +1853,47 @@ mod tests {
         CoordinateSpace, DisplayId, DpiScale, FrameId, FramePixelFormat, Point,
     };
     use std::time::SystemTime;
+
+    #[test]
+    fn file_delivery_refuses_ambiguous_inputs_before_opening_a_session() {
+        let server = McpServer::new("missing-sidecar".into());
+        let path = std::env::temp_dir().join("sample-private-file");
+        let open = json!({"operation":"open_files", "target_window_id":"w", "files":[path]});
+        let drop =
+            json!({"operation":"drop_files", "target_window_id":"w", "files":[path],"x":1,"y":2});
+        for intent in [open.clone(), drop.clone()] {
+            let parsed = file_intent(
+                intent.as_object().unwrap(),
+                intent["operation"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                parsed,
+                ComputerExecutionIntent::Pixel {
+                    action: ComputerAction::DeliverFiles { .. },
+                    ..
+                }
+            ));
+        }
+        for args in [
+            json!({"intent":open}),
+            json!({"intent":drop,"execution_mode":"takeover_only"}),
+            json!({"intent":open,"execution_mode":"background_only","fallback_policy":"allow"}),
+            json!({"intent":drop,"execution_mode":"background_only","strategy":"semantic_only"}),
+            json!({"intent":{"operation":"drop_files","target_window_id":"w","files":[path]},"execution_mode":"background_only"}),
+            json!({"intent":{"operation":"open_files","target_window_id":"w","files":[path],"x":3,"y":4},"execution_mode":"background_only"}),
+            json!({"intent":{"operation":"open_files","target_window_id":"w","files":["sample-private-file"]},"execution_mode":"background_only"}),
+            json!({"intent":{"operation":"drop_files","target_window_id":"w","files":[path],"x":-1,"y":1},"execution_mode":"background_only"}),
+        ] {
+            let result = server.execute(args);
+            assert_eq!(
+                result["structuredContent"]["error"]["code"],
+                "INVALID_ARGUMENTS"
+            );
+            assert!(!result.to_string().contains("sample-private-file"));
+        }
+        assert!(server.session.lock().unwrap().is_none());
+    }
 
     #[test]
     fn mcp_handshake_does_not_require_desktop_startup() {

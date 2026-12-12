@@ -1,6 +1,6 @@
 // Executed once per snapshot, in a private CDP world. The returned object is
 // retained by the debugger. No attributes or identifiers are added to the page.
-function (token, query, limit, allowUpload, allowDownload, origins = [], expectedOrigin = null) {
+function (token, query, limit, allowUpload, allowDownload, origins = [], expectedOrigin = null, allowDrop = false) {
   // A navigation can occur between frame discovery and world creation.
   if (expectedOrigin !== null && window.origin !== expectedOrigin) return null;
   const doc = document;
@@ -17,7 +17,9 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
   ]);
   const textTypes = new Set(["text", "search", "email", "tel", "url"]);
   const skipped = "script,style,noscript,template,object,embed,svg,[hidden],[inert],[aria-hidden=true]";
-  const control = "input,textarea,select,button,a[href],summary,[role],[tabindex],[contenteditable],[onclick],[draggable=true]";
+  const dropZone = "[ondrop],[ondragover],[aria-dropeffect~=copy i]";
+  const control = "input,textarea,select,button,a[href],summary,[role],[tabindex],[contenteditable],[onclick],[draggable=true]," +
+    dropZone;
 
   function wellFormed(text) {
     return text.toWellFormed ? text.toWellFormed() : text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
@@ -112,7 +114,7 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
     return !visible(el) || el.matches(":disabled") || el.closest("[aria-disabled=true]") ||
       style(el).pointerEvents === "none";
   }
-  function describe(el) {
+  function describe(el, includeDropFiles = allowDrop) {
     if (blocked(el)) return null;
     if (el.localName === "input" && el.type === "file") {
       const labelled = el.closest("label")?.control;
@@ -137,11 +139,16 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
     const link = el.matches("a[href]");
     const implicit = field ? "textbox" : button ? "button" : link ? "link" :
       el.localName === "select" ? "combobox" : type;
+    const acceptsDrop = el.matches(dropZone) &&
+      !el.isContentEditable && !el.closest("a[href],input,textarea,select,label,[aria-readonly=true]");
+    const acceptsFiles = acceptsDrop && includeDropFiles && el.ownerDocument === doc;
     if (!implicit && !interactive.has(role) && !el.hasAttribute("onclick") && el.tabIndex < 0) {
-      return el.matches("[draggable=true]") ?
-        { role: role || "generic", name: nameFor(el), actions: ["pointer"] } : null;
+      if (!acceptsDrop && !el.matches("[draggable=true]")) return null;
+      const actions = acceptsFiles ? ["pointer", "drop_files"] : ["pointer"];
+      return { role: role || "generic", name: nameFor(el), actions };
     }
     const actions = ["click", "pointer"];
+    if (acceptsFiles) actions.push("drop_files");
     if (field && !el.readOnly && !el.closest("[aria-readonly=true]")) actions.push("type");
     if (link && downloadable(el)) actions.push("download");
     // onclick and ARIA roles alone don't make a DOM node focusable.
@@ -153,7 +160,9 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
     // Reject recycled controls and links retargeted under an unchanged label.
     return JSON.stringify([info.role, info.name, info.actions, el.id, el.getAttribute("name"),
       el.getAttribute("type"), el.href, el.formAction, el.form?.action, el.getAttribute("target"),
-      el.getAttribute("download"), info.multiple, el.getAttribute("accept"), el.getAttribute("capture")]);
+      el.getAttribute("download"), info.multiple, el.getAttribute("accept"), el.getAttribute("capture"),
+      info.actions.includes("drop_files") &&
+        ["ondrop", "ondragover", "aria-dropeffect"].map(name => el.getAttribute(name))]);
   }
   // The first document and all descendant trees share one traversal budget.
   // Keep the actual parent boundary objects, never a CSS path or frame index.
@@ -344,9 +353,16 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
             const isRoot = node === node.ownerDocument.documentElement;
             const info = (isRoot || node.matches(control)) && describe(node);
             if (info) {
+              // A covered drop zone can still be a regular control. Keep
+              // its pointer ref for auto-wait, without granting file access.
+              let dropTarget;
+              if (info.actions.includes("drop_files")) {
+                dropTarget = fileTarget(scope, hit(node, scope));
+                if (!dropTarget) info.actions = info.actions.filter(action => action !== "drop_files");
+              }
               if (!info.actions.includes("upload") || hit(node, scope, true))
-                yield { el: node, scope, info };
-              if (!isRoot) descend = false;
+                yield { el: node, scope, info, dropTarget };
+              if (!isRoot && (!node.matches(dropZone) || info.actions.includes("click"))) descend = false;
             }
             if (node.isContentEditable || node.matches("input,textarea,select")) descend = false;
           }
@@ -387,7 +403,7 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
   }
   function current(el, record) {
     if (!attached(record)) return false;
-    const info = describe(el);
+    const info = describe(el, record.info.actions.includes("drop_files"));
     return info && fingerprint(el, info) === record.fingerprint;
   }
   // The same hit point can lie on a resizing element. Check the full box
@@ -402,7 +418,7 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
     if (targets.some(r => !r || !attached(r))) return "stale";
     if (action === "drag" && (targets[0].el === targets[1].el ||
         targets[0].el.ownerDocument !== targets[1].el.ownerDocument)) return "unsupported";
-    const capability = ["click", "type", "press_key"].includes(action) ? action : "pointer";
+    const capability = ["click", "type", "press_key", "drop_files"].includes(action) ? action : "pointer";
     for (const record of targets) {
       const { el, scope } = record;
       if (!record.info.actions.includes(capability) ||
@@ -413,6 +429,7 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
       if (!current(el, record)) return "stale";
       const point = hit(el, scope);
       if (!point) return "covered";
+      if (action === "drop_files" && fileTarget(scope, point) !== record.dropTarget) return "stale";
       record.sample = geometry(el, point);
     }
     return targets.map(r => r.sample);
@@ -545,6 +562,33 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
     if (Math.hypot(from.x - to.x, from.y - to.y) < 5) return "unsupported";
     return { from, to };
   }
+  // File drops are limited to the top document. A change of the child
+  // under the hit point can redirect the drop without moving its container.
+  function fileTarget(scope, point) {
+    const node = point && scope.tree.elementFromPoint(point.x, point.y);
+    return node && boundaryAllowed(node) ? node : null;
+  }
+  // Chromium dispatches by viewport point. Keep the full stability sample
+  // until drop and require the page to opt in by canceling a trusted dragover.
+  function dropPoint(records, ref, phase) {
+    const record = records.get(ref);
+    if (!record || !current(record.el, record)) return "stale";
+    const { el, info } = record;
+    if (el.ownerDocument !== doc || !info.actions.includes("drop_files")) return "unsupported";
+    const point = checkedHit(record, false);
+    if (typeof point === "string") return point;
+    if (fileTarget(record.scope, point) !== record.dropTarget) return "stale";
+    if (phase === "dragOver") {
+      window.addEventListener("dragover", event => {
+        const path = event.composedPath();
+        if (event.isTrusted && path[0] === record.dropTarget && path.includes(el) &&
+            event.dataTransfer?.types.includes("Files")) record.dragOver = event;
+      }, { capture: true, once: true, signal: AbortSignal.timeout(2000) });
+    }
+    if (phase === "drop" && (!record.dragOver?.defaultPrevented ||
+        record.dragOver.dataTransfer.dropEffect !== "copy")) return "unsupported";
+    return point;
+  }
   function transfer(records, ref, action, count) {
     const record = records.get(ref);
     if (!record || record.claimed || !current(record.el, record)) return "stale";
@@ -625,8 +669,8 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
       if (data.outline.length + separator.length + line.length > maxOutline) return false;
       data.outline += separator + line;
       if (item.info) {
-        const { el, scope } = item;
-        records.set(ref, { el, parent: el.parentNode, scope, info, fingerprint: fingerprint(el, info) });
+        const { el, scope, dropTarget } = item;
+        records.set(ref, { el, parent: el.parentNode, scope, info, dropTarget, fingerprint: fingerprint(el, info) });
         data.refs.push({ ref, ...info, frame_depth: scope.frameDepth, shadow_depth: scope.shadowDepth });
       }
       return true;
@@ -692,6 +736,7 @@ function (token, query, limit, allowUpload, allowDownload, origins = [], expecte
       probe: (...args) => probe(records, ...args),
       resolve: (...args) => resolve(records, ...args),
       drag: (...args) => drag(records, ...args),
+      dropPoint: (...args) => dropPoint(records, ...args),
       transfer: (...args) => transfer(records, ...args),
       keyTarget: (ref, focus) => keyTarget(records.get(ref), focus),
       frame: (ref, x, y) => frame(contents.get(ref), x, y),

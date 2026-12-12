@@ -6,7 +6,7 @@ from pathlib import Path
 from alice_computer import ToolError
 
 
-def exercise_transfers(client, page, url, upload_root: Path, download_root: Path,
+def exercise_transfers(client, page, url, upload_root: Path, download_root: Path, drop_root: Path,
                        snapshot, control, rejected, check):
     first = upload_root / "upload-canary.txt"
     second = upload_root / "附件.txt"
@@ -15,12 +15,16 @@ def exercise_transfers(client, page, url, upload_root: Path, download_root: Path
     sentinel = download_root / "attempted.txt"
     sentinel.write_bytes(b"preserve")
     files = [str(first), str(second)]
+    drag = [drop_root / "drop-canary.txt", drop_root / "放入.txt"]
+    drag[0].write_bytes(b"drop-private-content")
+    drag[1].write_text("拖放内容", encoding="utf-8")
     destination = str(download_root)
 
     def no_secrets(data):
         visible = json.dumps(data, ensure_ascii=False)
         for hidden in (str(upload_root), destination, first.name, second.name, "first-private-content",
-                       "第二份内容", "download-canary", "proposed-name.txt", sentinel.name):
+                       "第二份内容", "download-canary", "proposed-name.txt", sentinel.name,
+                       str(drop_root), drag[0].name, drag[1].name, "drop-private-content", "拖放内容"):
             check(json.dumps(hidden, ensure_ascii=False)[1:-1] not in visible,
                   "Transfer exposed a private name, URL or file content")
 
@@ -36,6 +40,10 @@ def exercise_transfers(client, page, url, upload_root: Path, download_root: Path
     check(not any(r["name"] in forbidden for r in data["refs"]), "Protected picker acquired a ref")
     downloads = {r["name"] for r in data["refs"] if "download" in r["actions"]}
     check(downloads == {"Save payload", "Redirect payload"}, "Unexpected download capabilities")
+    zones = {r["name"] for r in data["refs"] if "drop_files" in r["actions"]}
+    check(zones == {"Drop here", "Shadow drop", "Refuse drop", "Replace drop", "Moving drop",
+                    "No copy", "Changed handler", "Changed child"},
+          "Unexpected file drop zones")
 
     def single():
         return control(snapshot(client, page), "Single file", "upload")
@@ -62,6 +70,41 @@ def exercise_transfers(client, page, url, upload_root: Path, download_root: Path
         rejected("BROWSER_REF_STALE", client.browser_set_input_files, **page, ref=ref, files=files[:count])
         data = snapshot(client, page, expected)
         no_secrets(data)
+
+    def zone(name="Drop here"):
+        return control(snapshot(client, page), name, "drop_files")
+
+    rejected("BROWSER_FILE_DENIED", client.browser_drop_files, **page, ref=zone(), files=files)
+    rejected("BROWSER_FILE_DENIED", client.browser_set_input_files, **page, ref=single(), files=drag)
+    rejected("BROWSER_ACTION_UNAVAILABLE", client.browser_drop_files, **page, ref=single(), files=drag)
+    for name in ("Covered drop", "Child drop", "Disabled child"):
+        rejected("BROWSER_ACTION_UNAVAILABLE", client.browser_drop_files, **page,
+                 ref=control(snapshot(client, page), name, "pointer"), files=drag)
+    rejected("BROWSER_ACTION_UNAVAILABLE", client.browser_set_input_files, **page, ref=zone(), files=files)
+    for name, response in [("Refuse drop", "Declined on over"), ("Replace drop", "Replaced on enter"),
+                           ("Moving drop", "Moved on over"), ("No copy", "Rejected copy"),
+                           ("Changed handler", "Changed on over"), ("Changed child", "Replaced inner")]:
+        ref = zone(name)
+        try:
+            client.browser_drop_files(**page, ref=ref, files=drag)
+        except ToolError as error:
+            check(error.outcome_unknown and not error.retryable, "Drag interruption was reported as safe to retry")
+            no_secrets(error.data)
+        else:
+            raise RuntimeError(f"Drop dispatched after target refused or changed in {name}")
+        rejected("BROWSER_REF_STALE", client.browser_drop_files, **page, ref=ref, files=drag)
+        data = snapshot(client, page, response)
+        check("Unexpected drop" not in data["outline"], "A rejected zone received files")
+    for count, name in enumerate(["Drop here", "Shadow drop"], 1):
+        ref = zone(name)
+        receipt = client.browser_drop_files(**page, ref=ref, files=drag[:count]).data
+        check(receipt["effect"] == "dispatched" and receipt["file_count"] == count, "Wrong file count")
+        rejected("BROWSER_REF_STALE", client.browser_drop_files, **page, ref=ref, files=drag)
+        data = snapshot(client, page, f"Verified trusted drop {count}")
+        no_secrets(receipt)
+        no_secrets(data)
+        check("Unexpected drop" not in data["outline"], "A rejected zone received files")
+    print("PASS: hidden-tab file drops, separate grants, shadow DOM, declined, replaced and moving targets")
 
     expected = b"alice-local-download\n"
     completed = set()

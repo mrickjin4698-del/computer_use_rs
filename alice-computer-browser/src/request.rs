@@ -142,6 +142,13 @@ pub enum Request {
         reference: String,
         files: Vec<String>,
     },
+    BrowserDropFiles {
+        target_id: String,
+        tab_id: String,
+        #[serde(rename = "ref")]
+        reference: String,
+        files: Vec<String>,
+    },
     BrowserDownload {
         target_id: String,
         tab_id: String,
@@ -197,6 +204,7 @@ impl Request {
             | Self::BrowserType { target_id, .. }
             | Self::BrowserPointer { target_id, .. }
             | Self::BrowserSetInputFiles { target_id, .. }
+            | Self::BrowserDropFiles { target_id, .. }
             | Self::BrowserDownload { target_id, .. }
             | Self::BrowserDialog { target_id, .. }
             | Self::BrowserTab { target_id, .. }
@@ -233,6 +241,9 @@ impl Request {
                 tab_id, reference, ..
             }
             | Self::BrowserSetInputFiles {
+                tab_id, reference, ..
+            }
+            | Self::BrowserDropFiles {
                 tab_id, reference, ..
             }
             | Self::BrowserDownload {
@@ -293,7 +304,7 @@ impl Request {
                 }
                 Ok(())
             }
-            Self::BrowserSetInputFiles { files, .. } => {
+            Self::BrowserSetInputFiles { files, .. } | Self::BrowserDropFiles { files, .. } => {
                 if !(1..=32).contains(&files.len())
                     || !files.iter().all(|p| crate::files::valid_path(p))
                 {
@@ -644,11 +655,13 @@ mod tests {
             (json!(vec![&path; 32]), true),
             (json!(vec![&path; 33]), false),
         ] {
-            let request: Request = serde_json::from_value(json!({"browser_set_input_files":{
-                "target_id":"t","tab_id":"b","ref":"r","files":files
-            }}))
-            .unwrap();
-            assert_eq!(request.validate().is_ok(), valid);
+            for method in ["browser_set_input_files", "browser_drop_files"] {
+                let request: Request = serde_json::from_value(json!({method:{
+                    "target_id":"t","tab_id":"b","ref":"r","files":files
+                }}))
+                .unwrap();
+                assert_eq!(request.validate().is_ok(), valid);
+            }
         }
     }
 

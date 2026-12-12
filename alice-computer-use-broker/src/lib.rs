@@ -5,6 +5,7 @@
 //! policy, approval, audit, and event adapters around this boundary. No
 //! caller outside this crate receives a spawnable sidecar client.
 
+mod background_input;
 mod boundary;
 #[cfg(feature = "browser")]
 pub mod browser;
@@ -35,6 +36,7 @@ use alice_computer_use_sidecar_client::{
     ComputerHostError, ComputerHostService, ComputerHostServiceState, ComputerHostSession,
     ComputerHostStatus,
 };
+use background_input::BackgroundInput;
 use input_activity::{InputActivityMonitor, InputActivitySnapshot, ALICE_COMPUTER_INPUT_MARKER};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -175,6 +177,9 @@ impl BrokerExecutionRequest {
                 "request_id must be 1..=256 bytes".into(),
             ));
         }
+        self.execution
+            .validate_file_delivery()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
         self.session.owner.validate()
     }
 }
@@ -549,6 +554,7 @@ struct ComputerInteractionLease {
     /// top-level window changes (for example after a browser opens a tab).
     /// Pointer input continues to use the exact `target` window below.
     target_application: Option<ApplicationIdentity>,
+    background_input: Option<BackgroundInput>,
     action: InteractionActionClass,
     created_at: Instant,
     baseline: InputActivitySnapshot,
@@ -665,12 +671,38 @@ impl ComputerInteractionGuard {
             owner: session.owner.clone(),
             target,
             target_application: None,
+            background_input: None,
             action,
             created_at: Instant::now(),
             last_alice_input_sequence: baseline.alice_injected_sequence,
             last_hardware_input_sequence: baseline.hardware_sequence,
             baseline,
         })
+    }
+
+    fn bind_background_input(
+        &self,
+        lease: &mut ComputerInteractionLease,
+        request: &ComputerExecutionRequest,
+        windows: &[Window],
+        target: Option<&Window>,
+    ) {
+        if !background_route_allowed(request)
+            || request.execution_mode
+                != alice_computer_use_core::ComputerExecutionMode::BackgroundOnly
+            || lease.action.begins_held_gesture()
+            || lease.action.ends_held_gesture()
+            || self
+                .held_gesture_baselines
+                .lock()
+                .expect("interaction gesture state poisoned")
+                .contains_key(&lease.session_id)
+        {
+            return;
+        }
+        lease.background_input = target
+            .filter(|window| Some(&window.id) == lease.target.as_ref())
+            .and_then(|window| BackgroundInput::bind(request, windows, window));
     }
 
     fn preflight(
@@ -711,17 +743,32 @@ impl ComputerInteractionGuard {
                 actual,
             });
         }
-        self.check_activity(lease, false)?;
+        let verified =
+            allow_background && !focus_window_action && expected_target == lease.target.as_ref();
+        self.check_activity(lease, false, if verified { windows } else { &[] })?;
         self.set_state(InteractionState::NoConflict);
         Ok(actual)
     }
 
-    fn postflight(&self, lease: &mut ComputerInteractionLease) -> Result<(), BrokerError> {
-        let result = self.check_activity(lease, true).map(|_| ());
-        let current = self.monitor.snapshot();
+    fn postflight(
+        &self,
+        lease: &mut ComputerInteractionLease,
+        refresh_windows: impl FnOnce() -> Option<Vec<Window>>,
+    ) -> Result<(), BrokerError> {
+        // Recheck both windows after dispatch before accepting concurrent
+        // input. An absent/failed probe cannot grant an exemption.
+        let windows = if lease.background_input.is_some()
+            && self.monitor.snapshot().hardware_sequence > lease.baseline.hardware_sequence
+        {
+            refresh_windows()
+        } else {
+            None
+        };
+        // Only acknowledge events from the exact snapshot we admitted.
+        let current = self.check_activity(lease, true, windows.as_deref().unwrap_or_default())?;
         lease.last_alice_input_sequence = current.alice_injected_sequence;
         lease.last_hardware_input_sequence = current.hardware_sequence;
-        result
+        Ok(())
     }
 
     fn commit_gesture(&self, session_id: &ComputerSessionId, lease: &ComputerInteractionLease) {
@@ -754,7 +801,8 @@ impl ComputerInteractionGuard {
         &self,
         lease: &ComputerInteractionLease,
         dispatched: bool,
-    ) -> Result<(), BrokerError> {
+        windows: &[Window],
+    ) -> Result<InputActivitySnapshot, BrokerError> {
         let current = self.monitor.snapshot();
         if !current.monitor_available {
             self.set_state(InteractionState::ActivityUnknown);
@@ -778,6 +826,23 @@ impl ComputerInteractionGuard {
                 BrokerError::UserActivityUnknown("input event attribution became unknown".into())
             });
         }
+        #[cfg(windows)]
+        if lease.background_input.is_some() && current.foreground_changed_since(&lease.baseline) {
+            self.set_state(InteractionState::ContextChanged);
+            return Err(if dispatched {
+                BrokerError::OutcomeUnknown {
+                    code: "FOREGROUND_CONFLICT".into(),
+                    message: "foreground changed during strict background dispatch".into(),
+                }
+            } else {
+                BrokerError::ForegroundConflict {
+                    target: lease.target.clone(),
+                    actual: foreground_window(windows),
+                }
+            });
+        }
+        let check_moves = lease.action.blocks_hardware_mouse_move()
+            || (cfg!(windows) && lease.background_input.is_some());
         let other_keyboard = current.other_injected_keyboard_sequence
             > lease.baseline.other_injected_keyboard_sequence;
         let other_button = current.other_injected_mouse_button_sequence
@@ -786,11 +851,7 @@ impl ComputerInteractionGuard {
             > lease.baseline.other_injected_mouse_wheel_sequence;
         let other_move = current.other_injected_mouse_move_sequence
             > lease.baseline.other_injected_mouse_move_sequence;
-        if other_keyboard
-            || other_button
-            || other_wheel
-            || (other_move && lease.action.blocks_hardware_mouse_move())
-        {
+        if other_keyboard || other_button || other_wheel || (other_move && check_moves) {
             self.set_state(InteractionState::ExternalInputConflict);
             let message = format!(
                 "another injector overlapped lease={} session={} age_ms={} alice_seq={}->{} other_seq={}->{} hardware_seq={}->{} keyboard={} button={} wheel={} move={}",
@@ -825,11 +886,15 @@ impl ComputerInteractionGuard {
             current.hardware_mouse_wheel_sequence > lease.baseline.hardware_mouse_wheel_sequence;
         let hardware_move =
             current.hardware_mouse_move_sequence > lease.baseline.hardware_mouse_move_sequence;
-        if hardware_keyboard
-            || hardware_button
-            || hardware_wheel
-            || (hardware_move && lease.action.blocks_hardware_mouse_move())
+        if hardware_keyboard || hardware_button || hardware_wheel || (hardware_move && check_moves)
         {
+            if lease
+                .background_input
+                .as_ref()
+                .is_some_and(|scope| scope.permits(windows, &lease.baseline, &current))
+            {
+                return Ok(current);
+            }
             self.set_state(InteractionState::UserTakeover);
             let message = format!(
                 "hardware input overlapped lease={} owner_tool={} action={:?} alice_seq={} hardware_seq={}",
@@ -848,7 +913,7 @@ impl ComputerInteractionGuard {
                 BrokerError::UserTakeover
             });
         }
-        Ok(())
+        Ok(current)
     }
 
     fn complete(&self) {
@@ -941,6 +1006,7 @@ fn same_batch_target_identity(
                 | ComputerAction::RightClick { .. }
                 | ComputerAction::MovePointer { .. }
                 | ComputerAction::Drag { .. }
+                | ComputerAction::DeliverFiles { .. }
                 | ComputerAction::Scroll { .. }
                 | ComputerAction::MouseDown { .. }
                 | ComputerAction::MouseUp { .. }
@@ -1432,6 +1498,14 @@ impl ComputerExecutionBroker {
         })
     }
 
+    pub fn capture_window_frame(
+        &self,
+        reference: &BrokerSessionRef,
+        window_id: &WindowId,
+    ) -> Result<CaptureFrameMetadata, BrokerError> {
+        self.with_session(reference, |session| session.capture_window_frame(window_id))
+    }
+
     pub fn capture_frame(
         &self,
         reference: &BrokerSessionRef,
@@ -1865,6 +1939,12 @@ impl ComputerExecutionBroker {
                 ));
             }
         }
+        self.interaction.bind_background_input(
+            &mut interaction_lease,
+            &request.execution,
+            &windows,
+            target_window,
+        );
         let mut capability_profile = None;
         // Semantic actions already carry a generation-scoped AX element. A
         // capability probe here is both unnecessary (pixel admission only)
@@ -2111,7 +2191,7 @@ impl ComputerExecutionBroker {
                 };
                 focus_result.and_then(|()| {
                     self.interaction
-                        .postflight(&mut interaction_lease)
+                        .postflight(&mut interaction_lease, || session.window_list().ok())
                         .map(|()| value)
                 })
             }
@@ -2596,6 +2676,7 @@ fn request_target_window(request: &ComputerExecutionRequest) -> Option<WindowId>
             | ComputerAction::Drag { .. }
             | ComputerAction::Scroll { .. }
             | ComputerAction::FocusWindow { .. }
+            | ComputerAction::DeliverFiles { .. }
             | ComputerAction::ModifiedPointer { .. } => None,
         }),
         ComputerExecutionIntent::Semantic(_) => None,
@@ -2647,11 +2728,10 @@ fn is_unscoped_keyboard_input(request: &ComputerExecutionRequest) -> bool {
     )
 }
 
-/// Background admission is currently a macOS-native capability. Keeping this
-/// gate in the broker prevents the portable default from weakening Windows'
-/// foreground contract before a Windows background provider is implemented.
+/// Windows opts into window-scoped dispatch only in strict mode. Default
+/// and takeover batches still need a foreground target on that platform.
 fn background_route_allowed(request: &ComputerExecutionRequest) -> bool {
-    cfg!(target_os = "macos") && request.allows_background()
+    request.execution_mode.uses_native_background()
 }
 
 fn interaction_action_class(request: &ComputerExecutionRequest) -> InteractionActionClass {
@@ -2673,6 +2753,7 @@ fn interaction_action_class(request: &ComputerExecutionRequest) -> InteractionAc
             | ComputerAction::ModifierClick { .. } => InteractionActionClass::Click,
             ComputerAction::MovePointer { .. }
             | ComputerAction::Drag { .. }
+            | ComputerAction::DeliverFiles { .. }
             | ComputerAction::Scroll { .. } => InteractionActionClass::PointerGesture,
             ComputerAction::MouseDown { .. } => InteractionActionClass::HeldPointerDown,
             ComputerAction::MouseUp { .. } => InteractionActionClass::HeldPointerUp,
@@ -2737,7 +2818,9 @@ fn admit_pixel_capability(
         | ComputerAction::KeyDown { .. }
         | ComputerAction::KeyUp { .. }
         | ComputerAction::HoldKey { .. } => &profile.input.keyboard,
-        ComputerAction::FocusWindow { .. } => &profile.observation.window,
+        ComputerAction::FocusWindow { .. } | ComputerAction::DeliverFiles { .. } => {
+            &profile.observation.window
+        }
         _ => &profile.input.pointer,
     };
     admit(assessment)
@@ -2753,6 +2836,9 @@ impl Drop for ComputerExecutionBroker {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, target_os = "macos"))]
+    mod background_input;
+
     use super::{
         foreground_transition, same_target_identity, ApprovalReturnContext, BrokerError,
         BrokerSessionRef, ComputerInteractionGuard, ComputerRequestOwner, ComputerSessionId,
@@ -2785,16 +2871,7 @@ mod tests {
                 Some(WindowId::new("old-window")),
             )
             .unwrap();
-        lease.target_application = Some(ApplicationIdentity {
-            process_id: Some(42),
-            executable_name: Some("Browser".into()),
-            executable_path: None,
-            executable_hash: None,
-            process_architecture: ProcessArchitecture::Unknown,
-            top_level_window_class: None,
-            framework_hints: Vec::new(),
-            version: None,
-        });
+        lease.target_application = Some(browser_application());
         let mut active = window("new-tab", true);
         active.process_id = Some(42);
         assert!(guard
@@ -2825,6 +2902,19 @@ mod tests {
             computer_session_id: ComputerSessionId::new("test-session"),
             generation: 1,
             owner: ComputerRequestOwner::new("alice", "thread", "turn", "tool", None),
+        }
+    }
+
+    fn browser_application() -> ApplicationIdentity {
+        ApplicationIdentity {
+            process_id: Some(42),
+            executable_name: Some("Browser".into()),
+            executable_path: None,
+            executable_hash: None,
+            process_architecture: ProcessArchitecture::Unknown,
+            top_level_window_class: None,
+            framework_hints: Vec::new(),
+            version: None,
         }
     }
 
@@ -2883,10 +2973,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(guard.check_activity(&lease, false).is_ok());
+        assert!(guard.check_activity(&lease, false, &[]).is_ok());
         lease.include_observation(captured).unwrap();
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::UserTakeover)
         ));
         let unavailable =
@@ -2912,7 +3002,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::Hardware, InputEventKind::Keyboard);
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::UserTakeover)
         ));
         assert_eq!(guard.state(), InteractionState::UserTakeover);
@@ -2932,7 +3022,7 @@ mod tests {
             )
             .unwrap();
         monitor.record_for_test(InputSource::Hardware, InputEventKind::MouseMove);
-        assert!(guard.check_activity(&lease, false).is_ok());
+        assert!(guard.check_activity(&lease, false, &[]).is_ok());
     }
 
     #[test]
@@ -2949,7 +3039,7 @@ mod tests {
             )
             .unwrap();
         monitor.record_for_test(InputSource::Hardware, InputEventKind::MouseMove);
-        assert!(guard.check_activity(&lease, false).is_ok());
+        assert!(guard.check_activity(&lease, false, &[]).is_ok());
     }
 
     #[test]
@@ -2966,7 +3056,7 @@ mod tests {
             )
             .unwrap();
         monitor.record_for_test(InputSource::OtherInjected, InputEventKind::MouseMove);
-        assert!(guard.check_activity(&lease, false).is_ok());
+        assert!(guard.check_activity(&lease, false, &[]).is_ok());
     }
 
     #[test]
@@ -2989,7 +3079,7 @@ mod tests {
                 .unwrap();
             monitor.record_for_test(InputSource::Hardware, kind);
             assert!(matches!(
-                guard.check_activity(&lease, false),
+                guard.check_activity(&lease, false, &[]),
                 Err(BrokerError::UserTakeover)
             ));
         }
@@ -3010,7 +3100,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::Hardware, InputEventKind::MouseMove);
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::UserTakeover)
         ));
     }
@@ -3030,7 +3120,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::OtherInjected, InputEventKind::MouseMove);
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::ExternalInputConflict)
         ));
     }
@@ -3076,7 +3166,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        guard.check_activity(&down, false).unwrap();
+        guard.check_activity(&down, false, &[]).unwrap();
         guard.commit_gesture(&session.computer_session_id, &down);
         monitor.record_for_test(InputSource::Hardware, InputEventKind::MouseMove);
         let up = guard
@@ -3088,7 +3178,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            guard.check_activity(&up, false),
+            guard.check_activity(&up, false, &[]),
             Err(BrokerError::UserTakeover)
         ));
     }
@@ -3168,7 +3258,7 @@ mod tests {
             )
             .unwrap();
         monitor.record_for_test(InputSource::AliceInjected, InputEventKind::Keyboard);
-        assert!(guard.check_activity(&lease, false).is_ok());
+        assert!(guard.check_activity(&lease, false, &[]).is_ok());
     }
 
     #[test]
@@ -3186,7 +3276,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::OtherInjected, InputEventKind::Keyboard);
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::ExternalInputConflict)
         ));
         assert_eq!(guard.state(), InteractionState::ExternalInputConflict);
@@ -3207,7 +3297,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::OtherInjected, InputEventKind::MouseButton);
         assert!(matches!(
-            guard.check_activity(&lease, false),
+            guard.check_activity(&lease, false, &[]),
             Err(BrokerError::ExternalInputConflict)
         ));
 
@@ -3222,7 +3312,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(guard.check_activity(&fresh_lease, false).is_ok());
+        assert!(guard.check_activity(&fresh_lease, false, &[]).is_ok());
     }
 
     #[test]
@@ -3240,7 +3330,7 @@ mod tests {
             .unwrap();
         monitor.record_for_test(InputSource::Hardware, InputEventKind::Keyboard);
         assert!(matches!(
-            guard.postflight(&mut lease),
+            guard.postflight(&mut lease, || None),
             Err(BrokerError::OutcomeUnknown { code, .. }) if code == "USER_TAKEOVER"
         ));
         assert_eq!(guard.state(), InteractionState::UserTakeover);

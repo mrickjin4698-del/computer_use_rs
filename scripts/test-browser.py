@@ -313,6 +313,14 @@ def exercise(client, url, replace, replaced):
           "Browser tab list omitted a tab or returned an unsolicited snapshot")
     old = control(snapshot(client, page), "Apply")
     rejected("BROWSER_REF_STALE", client.browser_click, **other, ref=old)
+    client.browser_navigate(**other, url=url + "/drag")
+    data = snapshot(client, other, "Drag ready")
+    check(not any("drop_files" in r["actions"] for r in data["refs"]), "File drop available without grant")
+    client.browser_pointer(**other, kind="drag", ref=control(data, "Task card", "pointer"),
+                           destination_ref=control(data, "Done lane", "pointer"))
+    snapshot(client, other, "Trusted HTML drop")
+    snapshot(client, page, "Trusted scroll")
+    print("PASS: trusted HTML drag with Unicode DataTransfer in a background tab")
     exercise_dialogs(client, page, other, url)
     client.browser_tab(**other, action="close")
     rejected("BROWSER_TAB_STALE", client.get_browser_state, **other)
@@ -356,7 +364,7 @@ def binding(ready):
 def no_transfer_refs(client, page, url):
     client.browser_navigate(**page, url=url + "/transfers")
     data = snapshot(client, page, "Transfers ready")
-    check(not any({"upload", "download"}.intersection(r["actions"]) for r in data["refs"]),
+    check(not any({"upload", "download", "drop_files"}.intersection(r["actions"]) for r in data["refs"]),
           "Transfer actions available outside an authorized session")
 
 
@@ -375,11 +383,12 @@ def exercise_sessions(binary, url):
         no_transfer_refs(client, page, url)
 
     with tempfile.TemporaryDirectory() as tmp:
-        profiles, uploads, downloads = (Path(tmp) / name for name in ("profiles", "uploads", "downloads"))
-        for directory in (profiles, uploads, downloads):
+        profiles, uploads, downloads, drops = (Path(tmp) / name for name in ("profiles", "uploads", "downloads", "drops"))
+        for directory in (profiles, uploads, downloads, drops):
             directory.mkdir(mode=0o700)
         env = {"ALICE_COMPUTER_BROWSER_PROFILE_ROOT": str(profiles),
                "ALICE_COMPUTER_BROWSER_UPLOAD_ROOT": str(uploads),
+               "ALICE_COMPUTER_BROWSER_DROP_ROOT": str(drops),
                "ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT": str(downloads)}
         with patch.dict(os.environ, env), connect() as owner:
             ready = owner.browser_prepare(allow_launch=True, profile=named).data
@@ -426,7 +435,10 @@ def exercise_sessions(binary, url):
             restarted.browser_navigate(**restored, url=url + "/storage")
             snapshot(restarted, restored, "State persisted")
             print("PASS: host-only attach, detach and EOF, named profile lock, isolation and site data persistence")
-            exercise_transfers(restarted, restored, url, uploads, downloads, snapshot, control, rejected, check)
+            transfer_tab = restarted.browser_tab(target_id=restored["target_id"], action="new").data["tab_id"]
+            background = {**restored, "tab_id": transfer_tab}
+            exercise_transfers(restarted, background, url, uploads, downloads, drops, snapshot, control, rejected, check)
+            snapshot(restarted, restored, "State persisted")
 
 
 def exercise_frames(binary):
@@ -516,7 +528,7 @@ def main():
     # An absent desktop sidecar catches accidental dependence on desktop input.
     with patch.dict(os.environ), local_page() as fixture:
         # Never consult the caller's profile grants or endpoint in acceptance tests.
-        for suffix in ("WS_ENDPOINT", "PROFILE_ROOT", "UPLOAD_ROOT", "DOWNLOAD_ROOT", "FRAME_ORIGINS", "DESKTOP"):
+        for suffix in ("WS_ENDPOINT", "PROFILE_ROOT", "UPLOAD_ROOT", "DOWNLOAD_ROOT", "DROP_ROOT", "FRAME_ORIGINS", "DESKTOP"):
             os.environ.pop("ALICE_COMPUTER_BROWSER_" + suffix, None)
         if args.desktop:
             from browser_desktop import exercise_desktop

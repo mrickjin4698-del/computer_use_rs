@@ -32,6 +32,7 @@ server.
 | `alice-computer-use-sidecar-client` | Host-side process and session client |
 | `alice-computer-use-broker` | Leases, policy, approvals, interference detection, audit, and exactly-once dispatch |
 | `alice-computer-browser` | Isolated Chromium process, CDP transport, tab and page references |
+| `alice-computer-files` | Host-granted directories, private file copies and session limits for browser and desktop delivery |
 | `alice-computer` | Long-lived native sidecar executable |
 | `alice-computer-mcp` | Local stdio MCP server exposing the brokered tools |
 
@@ -48,6 +49,11 @@ window activation, and a CoreGraphics input activity monitor. The AXUIElement ba
 focus, invoke, value, toggle, selection, expansion, and range actions; the
 portable scroll-into-view action remains an explicit capability gap.
 
+Windows supports opt-in [background control](docs/windows-background.md) via
+UI Automation and per-window images via Windows Graphics Capture. Use
+`background_only` for a different process's inactive window. The default
+Windows input path still uses the foreground.
+
 On macOS, release builds can include the Swift native helper. It uses a stable
 `com.alice.computer.native` app identity and designated requirement for TCC,
 and ScreenCaptureKit for display capture, while Rust retains the broker,
@@ -59,14 +65,15 @@ sh scripts/build-macos-native-app.sh release
 ```
 
 The helper is discovered automatically beside the release binaries. On its
-first capture it requests Screen Recording and opens the matching System
+first display capture it requests Screen Recording and opens the matching System
 Settings pane if macOS does not show a prompt. Grant the entry named `Alice
 Computer Native`. If an older ad-hoc `AliceComputerNative` entry already
 exists, remove and re-add it once after switching to this stable requirement;
 deployments without the app bundle continue to use the CoreGraphics fallback.
 
-macOS requires the sidecar to be granted Screen Recording permission for display
-capture, Accessibility permission for input injection, and Input Monitoring
+Single-window capture only checks existing permission and never opens Settings.
+Without the helper, the sidecar needs Screen Recording for capture. macOS
+also requires Accessibility permission for input injection and Input Monitoring
 permission for the Broker's user-activity monitor. If the activity monitor is
 unavailable, Brokered side-effect actions fail closed while observation remains
 available.
@@ -123,6 +130,29 @@ the opt-in `python3 scripts/test-macos-ax.py` opens two same-title test windows.
 It invokes the right-hand test button, checks both windows, the foreground app
 and the cursor, then closes the fixture. It takes no screenshots.
 
+With a release build, the Swift helper and Screen Recording permission, two
+more opt-in tests capture only their own windows. Keep the desktop idle while
+they check the foreground application and real cursor position.
+
+- `python3 scripts/test-macos-window.py` checks fully overlapping windows with the same title, stale coordinates after a move, the lower button callback and the resulting PNG.
+- `python3 scripts/test-macos-gestures.py` checks the menu callback, horizontal and vertical sliders, bidirectional scrolling on both axes, rejection across controls and no replay after an uncertain write.
+
+On an idle, unlocked desktop, run `sh scripts/build-macos-native-app.sh release`
+and `python3 scripts/test-macos-files.py`. Two fixture processes check file
+contents, delivery callbacks, cleanup, foreground ownership, cursor position
+and the general clipboard change count.
+Add `--include-open` to test document opening. The fixture may become active.
+The script distinguishes inactive dispatch from an unknown outcome after
+activation and checks that the app received exactly one open request.
+
+For a separate manual concurrency check, run `python3 scripts/test-macos-concurrency.py --run`
+from a terminal with Accessibility and Input Monitoring access. Click the blue
+test area. Once the test starts, tap A and scroll or click in it for about ten
+seconds. Stop input at the end message before closing the window. The test checks
+hardware event attribution, foreground ownership and twelve background button
+callbacks in a second process. It counts events without recording typed text,
+taking screenshots or generating system input.
+
 ## Native browser control
 
 Following [Cua Driver's browser workflow](https://cua.ai/docs/cua-driver/guides/browsers),
@@ -168,6 +198,7 @@ with Computer() as computer:
 | `browser_pointer` | Set `kind` to `hover`, `right_click`, `double_click`, `scroll` or `drag`. Scroll deltas are CSS pixels and at least one must be nonzero. Document refs support scrolling only. |
 | `browser_dialog` | Use `action=inspect` with the target and tab to get `dialog` or null. For `accept` or `dismiss`, pass the exact `dialog_id`. Only accepting a prompt permits `prompt_text` (up to 4096 UTF-8 bytes). |
 | `browser_set_input_files` | Pass `files` and a ref supporting `upload`. The page can read the files immediately. Returns `file_count`. |
+| `browser_drop_files` | Drop approved copies of `files` on a main-document ref supporting `drop_files`. Returns the dispatched `file_count`. Verify receipt on the page. |
 | `browser_download` | Pass `destination_root` and a ref supporting `download`. Returns the generated filename `download_id` and byte count `bytes`. |
 | `browser_tab`, `browser_close` | Use `action=new` to create a blank tab or `action=close` with `tab_id` to close one. Use `browser_close` to end the binding. |
 
@@ -272,10 +303,15 @@ window, switches tabs and sends test text. macOS requires Accessibility access.
 The two isolated modes support separate host grants. File tools are disabled
 when attached to an external instance.
 
-- `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT` grants access to files that can be shared with a page. Supply 1–32 absolute paths to regular files. Multiple selections require a `multiple` input. The browser session can stage up to 128 files and 64 MiB in total. Review the site and the selected content first.
+- `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT` grants access to files for input controls. Multiple selections require a `multiple` input.
+- `ALICE_COMPUTER_BROWSER_DROP_ROOT` grants a separate directory for file drops. A zone in the main document or its open shadow DOM must declare `ondrop`, `ondragover` or `aria-dropeffect="copy"`. The page must call `preventDefault()` on `dragover` and allow `copy`. The driver waits for stability and checks the hit node and bounds before each phase. It stops if the target declines, moves or changes. Never replay an interrupted drop automatically.
 - `ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT` grants an existing directory. Use its absolute path or an existing subdirectory for `destination_root`. The driver accepts main-document, same-origin `a[download]` links up to 32 MiB per file. A mismatched final URL prevents delivery. Use `download_id` to locate the result. The driver ignores suggested filenames and never overwrites an existing destination.
 
-Give uploads, downloads and profiles separate private directories. See the
+For selections and drops, supply 1–32 absolute paths to regular files per call.
+The browser session can stage up to 128 files and 64 MiB across both operations.
+Interrupted transfers with an unknown outcome still count toward this limit.
+Review the site and selected content first. The page can read files immediately.
+Give selections, drops, downloads and profiles separate private directories. See the
 [Python examples](sdk/python/README.md) and [TypeScript examples](sdk/typescript/README.md).
 
 ### Snapshots and actions
@@ -300,8 +336,9 @@ focus moves. Inspect the page for partial input before continuing.
 
 For a mouse drag, supply distinct `ref` and `destination_ref` values from the
 same snapshot and frame. The driver checks both points before pressing the
-button and checks the destination again before releasing it. This supports
-pointer-driven controls. Native HTML drag data transfer is unverified.
+button and checks the destination again before releasing it. Chromium tests
+cover pointer-driven controls and a page passing Unicode text via HTML
+`DataTransfer` in a background tab. Dragging within a page requires no file grant.
 
 An alert, confirmation, prompt or beforeunload dialog can interrupt an
 operation. On `BROWSER_DIALOG_OPEN`, inspect the dialog, make an explicit
@@ -435,6 +472,20 @@ display**. The reads are sequential, so the UI can change between them. Other
 windows may be visible. Omit `include_screenshot` for tree-only observation.
 Use `screenshot_metadata=true` alone to capture frame geometry without encoding a PNG.
 
+On macOS and supported Windows desktops, request just the target window with
+`screenshot_scope="window"` on `computer_observe`.
+
+```json
+{"window_id":"<window_id>","semantic":true,"screenshot_scope":"window","include_screenshot":true}
+```
+
+For just the PNG, call `computer_screenshot` with `{"window_id":"<window_id>"}`.
+Choose either `window_id` or `screen_id`. The window must still be listed on
+the current desktop. Failed captures never substitute a display image.
+Check `capture_scope="window"` and `capture_window_id`. The image includes
+the window's title bar. Convert desktop bounds to image pixels on each axis
+with `(desktop_position - desktop_origin) × pixel_to_desktop_scale`.
+
 Prefer `computer_execute` with an observed `element_id`. For a visual target, pass
 `structuredContent.screenshot.capture_id` to `computer_use`. This macOS example
 moves the virtual cursor. Use the actual capture reference and image coordinates.
@@ -448,6 +499,13 @@ moves the virtual cursor. Use the actual capture reference and image coordinates
   input invalidates it. Window or foreground changes, frame eviction, display
   changes, restarts and user interference can block dispatch. Observe again
   after `STALE_CAPTURE`. Content inside a window can still change independently.
+- A window PNG's `capture_id` enforces `background_only`. A mismatched
+  `window_id` or `takeover_only` is rejected. The follow-up image stays on the
+  source window. Passing just `window_id` without the capture ID retains
+  display coordinates. On Windows strict pointer actions require a window
+  capture ID. On macOS, when a sibling window of the same app covers the
+  target, a single left click requires a unique enabled direct child button
+  at the point. Prefer an `element_id` for more complex controls.
 - For another display, use `computer_screenshot` with `screen_id` and read
   `structuredContent.metadata.capture_id`. The action uses that display's
   original frame and the follow-up PNG stays on the same display. An image
@@ -462,9 +520,18 @@ moves the virtual cursor. Use the actual capture reference and image coordinates
 
 | `execution_mode` | Behavior |
 | --- | --- |
-| `background_preferred` (default) | macOS prefers AX, PID delivery and a virtual cursor. A definitively unsupported route can fall back to the foreground. |
-| `background_only` | Prevents driver activation, global input and real-pointer takeover on macOS. Unsupported actions such as desktop shortcuts and drags return `BACKGROUND_UNAVAILABLE`. Windows rejects input in this mode. |
+| `background_preferred` (default) | macOS prefers AX, PID delivery and a virtual cursor, with a foreground fallback. Windows retains foreground execution. |
+| `background_only` | Prevents driver activation, global input and real-pointer takeover on macOS and Windows. Unsupported actions such as desktop shortcuts and cross-control drag and drop return `BACKGROUND_UNAVAILABLE`. |
 | `takeover_only` | Uses the legacy foreground path. |
+
+On Windows, use a fresh UI Automation element for invoke, toggle, selection,
+expand/collapse, value, range or scroll-into-view. Use `set_value` for text.
+A window frame supports virtual movement, a single left click on a supported
+control, a two-point slider adjustment or one-axis scrolling. Movement draws
+a marker without triggering hover. File delivery requires an application
+receiver for both open and drop. See [Windows setup and tests](docs/windows-background.md).
+An application can still open a dialog or activate itself. Reobserve after
+an uncertain result.
 
 On macOS ordinary keyboard and text actions follow the observed process.
 Pointer actions bind to a window. When global delivery is allowed, desktop
@@ -476,9 +543,23 @@ The macOS backend rejects ambiguous window matches and replaced controls.
 An AX write timeout invalidates the old references. Observe again to check
 the outcome.
 
+- A single right click uses `AXShowMenu` when advertised. Successful dispatch
+  still needs a separate check for menu visibility.
+- A two-point left drag can adjust one writable horizontal or vertical
+  `AXSlider` or `AXScrollBar`. Start at the current thumb. For a scroll bar,
+  end on its page-up or page-down track. The driver writes `AXValue` once,
+  then verifies the result. A mismatch leaves the outcome unknown. Freehand
+  drawing has no strict background route. File delivery uses separate actions.
+- Strict background actions can overlap input to a different foreground app
+  when the monitor attributes all relevant hardware events to that process and
+  both windows retain their identity and geometry. PID-based keyboard delivery
+  also requires a single visible target window for this exception. When event
+  attribution is missing the usual interference checks apply. Reobserve if a
+  conflict is detected after dispatch.
+
 `computer_health` reports input monitor availability, the approval profile and
-platform support for strict background delivery. macOS requests Accessibility
-and Screen Recording when the corresponding capability is first used.
+platform support for strict background delivery. `window_capture_supported`
+indicates backend support. Screen Recording still requires a separate grant.
 
 On macOS, display-mode pixel dimensions are used for `DisplayPhysical` scaling,
 while each captured frame reports its actual image backing scale. This keeps
@@ -494,6 +575,35 @@ Foreground, frame freshness, target security, desktop leases, and
 user-interference checks remain active in either mode. Only connect this MCP
 server to a trusted local agent, and keep human confirmation in the agent layer
 for login, payment, deletion, and other consequential actions.
+
+### Background file delivery on macOS
+
+Before launching MCP, set `ALICE_COMPUTER_DESKTOP_FILE_ROOT` to a private
+directory containing only approved files. Browser grants are independent.
+Select a visible window of a different, inactive app with `computer_observe`.
+Pass 1–32 absolute paths to regular files. Symlinks and multiply linked files
+are refused. Each desktop session can retain up to 128 copies totalling 64 MiB.
+Keep the session open until the recipient finishes reading the copies.
+
+| `computer_execute` operation | Destination and receipt |
+| --- | --- |
+| `open_files` | Disabled by default. Set `ALICE_COMPUTER_DESKTOP_OPEN_APP` to the absolute path of a trusted `.app` with a single running instance. The app selects its own window and may activate itself. Launch Services confirms dispatch with `verified=false`. Check the result separately. |
+| `drop_files` | A view registered with [AliceFileDrop](macos-native-helper/README.md). Configure `ALICE_COMPUTER_DESKTOP_DROP_SOCKET` on the host. Measure `x` and `y` in macOS points right and down from the whole window's top left, including the title bar. A receipt with `verified=true` confirms acceptance by the view. An asynchronous import may still be pending. |
+
+For example, send a copy to a registered view with these `computer_execute` arguments.
+
+```json
+{"intent":{"operation":"drop_files","target_window_id":"<window_id>","files":["/approved/report.txt"],"x":180,"y":135},"strategy":"pixel_only","execution_mode":"background_only","fallback_policy":"deny"}
+```
+
+For app-level dispatch, change `operation` to `open_files` and omit `x` and `y`.
+Neither operation moves the real pointer, changes the general clipboard or
+retries in the foreground. Apps can still activate themselves or open dialogs.
+`open_files` retains the ordinary input interference checks. Leave it disabled
+if a focus change would be disruptive.
+Check the recipient after a lost receipt or unknown outcome. Arbitrary third-party
+controls without a receiver cannot accept a targeted drop through this API.
+For websites use `browser_drop_files`.
 
 ## Security model
 

@@ -24,12 +24,22 @@ dependencies = [
 name = "alice-computer-browser"
 version = "0.1.0"
 dependencies = [
+ "alice-computer-files",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tungstenite",
  "url",
+ "windows-sys",
+]
+
+[[package]]
+name = "alice-computer-files"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
  "windows-sys",
 ]
 
@@ -72,8 +82,10 @@ dependencies = [
 name = "alice-computer-use-runtime"
 version = "0.1.0"
 dependencies = [
+ "alice-computer-files",
  "alice-computer-use-core",
  "async-trait",
+ "libc",
  "png",
  "serde",
  "serde_json",

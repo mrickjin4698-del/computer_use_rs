@@ -44,7 +44,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod ax_gestures;
 mod ax_target;
+mod file_delivery;
+mod window_capture;
 use ax_target::{ax_children, ax_target_record, find_ax_window, AxElement, AxWindow};
 
 type CFIndex = isize;
@@ -53,10 +56,8 @@ type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 type CFDictionaryRef = *const c_void;
-type CFDataRef = *const c_void;
 type CGImageRef = *const c_void;
 type CGDisplayModeRef = *const c_void;
-type CGDataProviderRef = *const c_void;
 type CGEventRef = *const c_void;
 type CGEventSourceRef = *const c_void;
 
@@ -113,8 +114,6 @@ extern "C" {
     fn CFNumberGetValue(number: CFTypeRef, number_type: c_int, value: *mut c_void) -> u8;
     fn CFNumberCreate(allocator: CFTypeRef, number_type: c_int, value: *const c_void) -> CFTypeRef;
     fn CFBooleanGetValue(value: CFTypeRef) -> u8;
-    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
-    fn CFDataGetLength(data: CFDataRef) -> CFIndex;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -190,10 +189,20 @@ extern "C" {
     fn CGImageRelease(image: CGImageRef);
     fn CGImageGetWidth(image: CGImageRef) -> usize;
     fn CGImageGetHeight(image: CGImageRef) -> usize;
-    fn CGImageGetBytesPerRow(image: CGImageRef) -> usize;
-    fn CGImageGetBitmapInfo(image: CGImageRef) -> u32;
-    fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
-    fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
+    static kCGColorSpaceSRGB: CFStringRef;
+    fn CGColorSpaceCreateWithName(name: CFStringRef) -> *const c_void;
+    fn CGColorSpaceRelease(space: *const c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *const c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: CGImageRef);
+    fn CGContextRelease(context: *mut c_void);
     fn CGRectMakeWithDictionaryRepresentation(dictionary: CFDictionaryRef, rect: *mut CGRect)
         -> u8;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
@@ -419,9 +428,12 @@ impl MacSemanticSessionState {
 
 struct StoredFrame {
     metadata: CaptureFrameMetadata,
+    window: Option<(WindowId, Rect)>,
     pixels: Vec<u8>,
     encoded_png: Option<Vec<u8>>,
 }
+
+type NativeCapture = (Vec<u8>, u32, u32, u32);
 
 /// Long-lived ScreenCaptureKit bridge. The helper is deliberately a separate
 /// app bundle so macOS TCC can associate Screen Recording with a stable Bundle
@@ -442,7 +454,7 @@ impl SwiftCaptureClient {
         ));
         let _ = std::fs::remove_file(&socket_path);
         Command::new("/usr/bin/open")
-            .args(["-n", "-a"])
+            .args(["-g", "-n", "-a"])
             .arg(path)
             .args(["--args", "--socket"])
             .arg(&socket_path)
@@ -499,15 +511,8 @@ impl SwiftCaptureClient {
         )))
     }
 
-    fn capture_display(
-        &mut self,
-        display_id: u32,
-    ) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+    fn capture(&self, request: serde_json::Value) -> Result<NativeCapture, ComputerError> {
         let mut stream = self.connect()?;
-        let request = serde_json::json!({
-            "method": "capture_display",
-            "display_id": display_id,
-        });
         serde_json::to_writer(&mut stream, &request).map_err(|error| {
             ComputerError::Backend(format!("failed to write Swift capture request: {error}"))
         })?;
@@ -526,7 +531,9 @@ impl SwiftCaptureClient {
         let response: serde_json::Value = serde_json::from_str(&line).map_err(|error| {
             ComputerError::Backend(format!("invalid Swift capture response: {error}"))
         })?;
-        if !response
+        if request["method"] == "capture_window" {
+            window_capture::validate_reply(&request, &response)?;
+        } else if !response
             .get("ok")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
@@ -570,7 +577,12 @@ impl SwiftCaptureClient {
         let expected = (stride as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| ComputerError::Backend("Swift capture byte count overflow".into()))?;
-        if data_bytes != expected || data_bytes > FRAME_STORE_MAX_BYTES {
+        if width == 0
+            || height == 0
+            || width.checked_mul(4) != Some(stride)
+            || data_bytes != expected
+            || data_bytes > FRAME_STORE_MAX_BYTES
+        {
             return Err(ComputerError::Backend(
                 "Swift capture returned an invalid or oversized pixel buffer".into(),
             ));
@@ -602,15 +614,16 @@ fn swift_capture_helper_path() -> Option<PathBuf> {
         if path.is_dir() {
             let bundled = path.join("Contents/MacOS/alice-computer-native");
             if bundled.is_file() {
-                return Some(bundled);
+                return Some(path);
             }
         }
     }
     let executable = std::env::current_exe().ok()?;
-    let bundled = executable
-        .parent()?
-        .join("AliceComputerNative.app/Contents/MacOS/alice-computer-native");
-    bundled.is_file().then_some(bundled)
+    let bundled = executable.parent()?.join("AliceComputerNative.app");
+    bundled
+        .join("Contents/MacOS/alice-computer-native")
+        .is_file()
+        .then_some(bundled)
 }
 
 #[derive(Default)]
@@ -773,6 +786,7 @@ pub struct MacNativeBackend {
     initialized: bool,
     topology: Option<MacTopology>,
     swift_capture: Option<SwiftCaptureClient>,
+    deliveries: HashMap<ComputerSessionId, alice_computer_files::FileStore>,
     next_frame: u64,
     frames: HashMap<ComputerSessionId, FrameStore>,
     pressed: HashMap<ComputerSessionId, PressedState>,
@@ -787,6 +801,7 @@ impl MacNativeBackend {
             initialized: false,
             topology: None,
             swift_capture: None,
+            deliveries: HashMap::new(),
             next_frame: 0,
             frames: HashMap::new(),
             pressed: HashMap::new(),
@@ -969,14 +984,6 @@ impl MacNativeBackend {
         self.topology.as_ref().ok_or(ComputerError::NotInitialized)
     }
 
-    fn validate_display_id(&self, display_id: &DisplayId) -> Result<(), ComputerError> {
-        if self.topology()?.displays.contains_key(display_id) {
-            Ok(())
-        } else {
-            Err(ComputerError::UnknownDisplay(display_id.to_string()))
-        }
-    }
-
     fn primary_display(&self) -> Result<(DisplayId, MacDisplay, DisplayInfo), ComputerError> {
         let native = self.topology()?;
         let id = native
@@ -1024,17 +1031,21 @@ impl MacNativeBackend {
         self.frames.entry(session.clone()).or_default()
     }
 
-    fn capture_native_display(
-        &mut self,
-        display_id: u32,
-    ) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+    fn swift_capture_client(&mut self) -> Result<Option<&SwiftCaptureClient>, ComputerError> {
         if self.swift_capture.is_none() {
             if let Some(path) = swift_capture_helper_path() {
                 self.swift_capture = Some(SwiftCaptureClient::spawn(&path)?);
             }
         }
-        if let Some(helper) = self.swift_capture.as_mut() {
-            return helper.capture_display(display_id);
+        Ok(self.swift_capture.as_ref())
+    }
+
+    fn capture_native_display(&mut self, display_id: u32) -> Result<NativeCapture, ComputerError> {
+        if let Some(helper) = self.swift_capture_client()? {
+            return helper.capture(serde_json::json!({
+                "method": "capture_display",
+                "display_id": display_id,
+            }));
         }
         capture_native_display_core(display_id)
     }
@@ -1044,20 +1055,35 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         display_id: &DisplayId,
     ) -> Result<CaptureFrameMetadata, ComputerError> {
-        self.validate_display_id(display_id)?;
-        let (generation, display) = {
-            let topology = self.topology()?;
-            (
-                topology.topology.topology_generation,
-                topology
-                    .displays
-                    .get(display_id)
-                    .cloned()
-                    .ok_or_else(|| ComputerError::UnknownDisplay(display_id.to_string()))?,
-            )
-        };
+        let display = self
+            .topology()?
+            .displays
+            .get(display_id)
+            .cloned()
+            .ok_or_else(|| ComputerError::UnknownDisplay(display_id.to_string()))?;
         let started = Instant::now();
-        let (mut pixels, width, height, stride) = self.capture_native_display(display.native_id)?;
+        let capture = self.capture_native_display(display.native_id)?;
+        self.store_capture(
+            session,
+            display_id,
+            display.global_bounds,
+            None,
+            capture,
+            started,
+        )
+    }
+
+    fn store_capture(
+        &mut self,
+        session: &ComputerSessionId,
+        display_id: &DisplayId,
+        bounds: Rect,
+        window: Option<&WindowId>,
+        capture: NativeCapture,
+        started: Instant,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        let generation = self.topology()?.topology.topology_generation;
+        let (mut pixels, width, height, stride) = capture;
         let frame_id = FrameId::new(format!("mac-frame-{generation}-{}", self.next_frame));
         self.next_frame = self.next_frame.saturating_add(1);
         // `CGDisplayBounds` and CGEvent coordinates are expressed in logical
@@ -1067,15 +1093,20 @@ impl MacNativeBackend {
         // reports the user-selected logical mode, not the image backing size.
         // The captured image is the authoritative source for screenshot
         // pixel normalization.
-        let pixel_to_desktop_scale = capture_pixel_scale(display.global_bounds, width, height);
-        if let Some(cursor) = self.virtual_cursor.get(session) {
+        let pixel_to_desktop_scale = capture_pixel_scale(bounds, width, height);
+        // A desktop cursor can belong to an unrelated, overlapping window.
+        if let Some(cursor) = self
+            .virtual_cursor
+            .get(session)
+            .filter(|_| window.is_none())
+        {
             draw_virtual_cursor(
                 &mut pixels,
                 width,
                 height,
                 stride,
                 cursor,
-                display.global_bounds.origin,
+                bounds.origin,
                 pixel_to_desktop_scale,
             );
         }
@@ -1084,7 +1115,7 @@ impl MacNativeBackend {
             display_id: display_id.clone(),
             topology_generation: generation,
             coordinate_space: CoordinateSpace::ScreenshotPixel,
-            desktop_origin: display.global_bounds.origin,
+            desktop_origin: bounds.origin,
             width,
             height,
             pixel_format: FramePixelFormat::Bgra8,
@@ -1102,6 +1133,7 @@ impl MacNativeBackend {
         let store_started = Instant::now();
         self.frame_store_mut(session).insert(StoredFrame {
             metadata: metadata.clone(),
+            window: window.map(|id| (id.clone(), bounds)),
             pixels,
             encoded_png: None,
         })?;
@@ -1254,6 +1286,7 @@ impl MacNativeBackend {
         };
         self.frame_store_mut(session).insert(StoredFrame {
             metadata: metadata.clone(),
+            window: None,
             pixels: canvas,
             encoded_png: None,
         })?;
@@ -1302,6 +1335,29 @@ impl MacNativeBackend {
         session: &ComputerSessionId,
         coordinate: &Coordinate,
     ) -> Result<(CGPoint, String), ComputerError> {
+        self.resolve_coordinate(session, coordinate, None)
+    }
+
+    fn background_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: &WindowRecord,
+    ) -> Result<(CGPoint, String), ComputerError> {
+        self.resolve_coordinate(session, coordinate, Some(target))
+    }
+
+    fn resolve_coordinate(
+        &self,
+        session: &ComputerSessionId,
+        coordinate: &Coordinate,
+        target: Option<&WindowRecord>,
+    ) -> Result<(CGPoint, String), ComputerError> {
+        if coordinate.frame_id.is_some() && coordinate.space != CoordinateSpace::ScreenshotPixel {
+            return Err(ComputerError::InvalidCoordinate(
+                "a frame id requires screenshot pixel coordinates".into(),
+            ));
+        }
         if coordinate.extent.width <= 0.0
             || coordinate.extent.height <= 0.0
             || coordinate.dpi.x <= 0.0
@@ -1355,6 +1411,20 @@ impl MacNativeBackend {
                         "screenshot frame {frame_id} is not owned by this session"
                     ))
                 })?;
+                if let Some((id, bounds)) =
+                    store.frames.get(frame_id).and_then(|f| f.window.as_ref())
+                {
+                    let current = target.filter(|window| window.id == *id).ok_or_else(|| {
+                        ComputerError::InvalidCoordinate(
+                            "window frame requires a background action on its source window".into(),
+                        )
+                    })?;
+                    if current.bounds != *bounds {
+                        return Err(ComputerError::StaleDisplay(
+                            "window moved or resized since capture".into(),
+                        ));
+                    }
+                }
                 let state = store.state(frame_id, topology.topology.topology_generation);
                 if state.state != FrameState::Current {
                     return Err(ComputerError::StaleDisplay(format!(
@@ -1423,6 +1493,8 @@ impl MacNativeBackend {
             action,
             ComputerAction::Click { .. }
                 | ComputerAction::DoubleClick { .. }
+                | ComputerAction::RightClick { .. }
+                | ComputerAction::Drag { .. }
                 | ComputerAction::Scroll { .. }
                 | ComputerAction::TypeText { at: Some(_), .. }
         ) {
@@ -1501,8 +1573,9 @@ impl MacNativeBackend {
         &mut self,
         session: &ComputerSessionId,
         coordinate: &Coordinate,
+        target: &WindowRecord,
     ) -> Result<(CGPoint, String), ComputerError> {
-        let (point, detail) = self.coordinate(session, coordinate)?;
+        let (point, detail) = self.background_coordinate(session, coordinate, target)?;
         let state = self.virtual_cursor.entry(session.clone()).or_default();
         state.position = Some(Point {
             x: point.x,
@@ -1532,18 +1605,7 @@ impl MacNativeBackend {
         point: CGPoint,
         expected: Option<&MacElementRecord>,
     ) -> Result<AxElement, ComputerError> {
-        if !contains(
-            target.bounds,
-            Point {
-                x: point.x,
-                y: point.y,
-            },
-        ) {
-            return Err(ComputerError::InvalidCoordinate(
-                "coordinate is outside the target window".into(),
-            ));
-        }
-        AxElement::hit_test(target, point, expected)
+        AxElement::hit_test(target, point, expected, false)
     }
 
     fn background_pointer_action(
@@ -1555,18 +1617,31 @@ impl MacNativeBackend {
     ) -> Result<String, ComputerError> {
         match action {
             ComputerAction::MovePointer { to } => {
-                let (_, detail) = self.virtual_cursor_move(session, to)?;
+                let (_, detail) = self.virtual_cursor_move(session, to, target)?;
                 Ok(format!("route=background_virtual_cursor; {detail}"))
             }
             ComputerAction::Click { at } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
-                let hit = self.background_element_at(target, point, expected)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                // Only a validated single-window image can show a button
+                // underneath another window of the same application.
+                let isolated = at
+                    .frame_id
+                    .as_ref()
+                    .and_then(|id| self.frames.get(session)?.frames.get(id))
+                    .is_some_and(|frame| frame.window.is_some());
+                let hit = AxElement::hit_test(target, point, expected, isolated)?;
                 let element = hit.raw();
                 ax_perform_action(element, "AXPress")?;
                 Ok(format!("route=background_ax_press; {detail}"))
             }
+            ComputerAction::RightClick { at } => {
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
+                let hit = self.background_element_at(target, point, expected)?;
+                ax_gestures::show_menu(&hit)?;
+                Ok(format!("route=background_ax_show_menu; {detail}"))
+            }
             ComputerAction::DoubleClick { at } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
                 let hit = self.background_element_at(target, point, expected)?;
                 let element = hit.raw();
                 let first = ax_perform_action(element, "AXPress");
@@ -1588,7 +1663,7 @@ impl MacNativeBackend {
                 direction,
                 amount,
             } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
                 let hit = self.background_element_at(target, point, expected)?;
                 let action_name = match direction {
                     ScrollDirection::Up => "AXScrollUp",
@@ -1610,7 +1685,7 @@ impl MacNativeBackend {
             ComputerAction::TypeText {
                 text, at: Some(at), ..
             } => {
-                let (point, detail) = self.virtual_cursor_move(session, at)?;
+                let (point, detail) = self.virtual_cursor_move(session, at, target)?;
                 let hit = self.background_element_at(target, point, expected)?;
                 let element = hit.raw();
                 if ax_attribute_bool(element, "AXFocused") != Some(true) {
@@ -1821,16 +1896,23 @@ impl MacNativeBackend {
         target: &WindowRecord,
         action: &ComputerAction,
         expected: Option<&MacElementRecord>,
-    ) -> Result<ComputerActionResult, ComputerError> {
+    ) -> Result<ComputerExecutionVerification, ComputerError> {
+        if let ComputerAction::DeliverFiles { files, destination } = action {
+            return self.deliver_files(session, target, files, destination);
+        }
         if let ComputerAction::FocusWindow { window_id } = action {
             let detail = self.focus_window(window_id)?;
-            return Ok(ComputerActionResult {
-                status: ActionStatus::Performed,
-                observation: None,
-                backend_detail: Some(format!(
-                    "backend=mac-native; route=takeover_focus; {detail}"
-                )),
-            });
+            return Ok(pixel_execution_verification(format!(
+                "backend=mac-native; route=takeover_focus; {detail}"
+            )));
+        }
+        if let ComputerAction::Drag {
+            from,
+            to,
+            button: MouseButton::Left,
+        } = action
+        {
+            return self.background_range_drag(session, target, from, to);
         }
         if matches!(
             action,
@@ -1841,14 +1923,16 @@ impl MacNativeBackend {
                 | ComputerAction::KeyUp { .. }
                 | ComputerAction::HoldKey { .. }
         ) {
-            return self.execute_application(session, &Self::application_identity(target), action);
+            let result =
+                self.execute_application(session, &Self::application_identity(target), action)?;
+            return Ok(pixel_execution_verification(
+                result.backend_detail.unwrap_or_default(),
+            ));
         }
         let detail = self.background_pointer_action(session, target, action, expected)?;
-        Ok(ComputerActionResult {
-            status: ActionStatus::Performed,
-            observation: None,
-            backend_detail: Some(format!("backend=mac-native; {detail}")),
-        })
+        Ok(pixel_execution_verification(format!(
+            "backend=mac-native; {detail}"
+        )))
     }
 
     /// Bind a semantic element to the least invasive pixel action that can be
@@ -1911,6 +1995,7 @@ impl MacNativeBackend {
         action: &ComputerAction,
         semantic_binding: Option<(&PixelTarget, &MacElementRecord)>,
     ) -> Result<String, ComputerError> {
+        self.validate_takeover_frames(session, action)?;
         let focus_detail = self.focus_window(target)?;
         if let Some((binding, record)) = semantic_binding {
             // Activation can rearrange or replace the contents. The old
@@ -1961,7 +2046,7 @@ impl MacNativeBackend {
             match self.execute_background(session, &window, action, Some(&record)) {
                 Ok(result) => {
                     return Ok(result
-                        .backend_detail
+                        .detail
                         .unwrap_or_else(|| "route=background_pixel".into()))
                 }
                 Err(error) if !can_take_over(mode, &error) => return Err(error),
@@ -2991,6 +3076,7 @@ impl ComputerBackend for MacNativeBackend {
             self.release_pressed(&session);
         }
         self.frames.clear();
+        self.deliveries.clear();
         self.semantic.clear();
         self.virtual_cursor.clear();
         self.topology = None;
@@ -3019,6 +3105,7 @@ impl ComputerBackend for MacNativeBackend {
         vec![
             Capability { name: "display_enumeration", state: CapabilityState::Supported, detail: "CoreGraphics active display enumeration" },
             Capability { name: "window_enumeration", state: CapabilityState::Supported, detail: "CoreGraphics on-screen window metadata" },
+            Capability { name: "window_capture", state: CapabilityState::Supported, detail: "Independent capture of a single on-screen window, including when covered. Requires Screen Recording permission." },
             Capability { name: "screenshot", state: CapabilityState::Supported, detail: "ScreenCaptureKit helper display capture with CoreGraphics fallback; Screen Recording permission required" },
             Capability { name: "virtual_desktop_screenshot", state: CapabilityState::Supported, detail: "Per-display ScreenCaptureKit captures composited across active displays; Screen Recording permission required" },
             Capability { name: "pixel_input", state: CapabilityState::Supported, detail: "CoreGraphics CGEvent mouse and keyboard injection; Accessibility permission required" },
@@ -3105,6 +3192,16 @@ impl ComputerBackend for MacNativeBackend {
         self.capture_display_frame(session, screen)
     }
 
+    async fn capture_window_frame(
+        &mut self,
+        session: &ComputerSessionId,
+        window: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerError> {
+        self.ensure_initialized()?;
+        self.refresh_topology()?;
+        self.capture_native_window(session, window)
+    }
+
     async fn frame_metadata(
         &mut self,
         session: &ComputerSessionId,
@@ -3170,9 +3267,15 @@ impl ComputerBackend for MacNativeBackend {
     ) -> Result<ComputerActionResult, ComputerError> {
         self.ensure_initialized()?;
         self.refresh_topology()?;
+        self.validate_takeover_frames(session, action)?;
         let action_name = action_name(action);
         let detail = match action {
             ComputerAction::FocusWindow { window_id } => self.focus_window(window_id)?,
+            ComputerAction::DeliverFiles { .. } => {
+                return Err(ComputerError::InvalidAction(
+                    "File delivery requires strict background execution".into(),
+                ))
+            }
             ComputerAction::MovePointer { to } => {
                 let (point, detail) = self.coordinate(session, to)?;
                 self.send_mouse(K_CG_MOUSE_MOVED, point, MouseButton::Left)?;
@@ -3386,6 +3489,7 @@ impl ComputerBackend for MacNativeBackend {
         request: &ComputerExecutionRequest,
     ) -> Result<ComputerExecutionResult, ComputerError> {
         validate_background_request(request)?;
+        request.validate_file_delivery()?;
         self.ensure_initialized()?;
         self.refresh_topology()?;
         let started = Instant::now();
@@ -3574,15 +3678,12 @@ impl ComputerBackend for MacNativeBackend {
                                     ComputerAction::FocusWindow { .. }
                                 ) {
                                     "focus action used the explicit takeover path".into()
+                                } else if matches!(action, ComputerAction::DeliverFiles { .. }) {
+                                    "File copies dispatched. Check the receiving application before continuing.".into()
                                 } else {
                                     "background AX/PID action succeeded without activating or moving the real pointer".into()
                                 };
-                                let detail = result
-                                    .backend_detail
-                                    .clone()
-                                    .unwrap_or_else(|| "background route completed".into());
-                                execution_verification =
-                                    pixel_execution_verification(detail.clone());
+                                execution_verification = result;
                                 attempts.push(ComputerExecutionAttempt {
                                     method: pixel_execution_method(action),
                                     outcome: final_outcome,
@@ -3592,7 +3693,7 @@ impl ComputerBackend for MacNativeBackend {
                                     generation_before: None,
                                     generation_after: None,
                                     timing_ms: pixel_attempt_ms,
-                                    detail: Some(detail),
+                                    detail: execution_verification.detail.clone(),
                                 });
                             }
                             Err(error) => {
@@ -3978,6 +4079,7 @@ impl ComputerBackend for MacNativeBackend {
     async fn close_session(&mut self, session: &ComputerSessionId) -> Result<(), ComputerError> {
         self.release_pressed(session);
         self.frames.remove(session);
+        self.deliveries.remove(session);
         self.semantic.remove(session);
         self.virtual_cursor_clear(session);
         Ok(())
@@ -4732,6 +4834,27 @@ struct WindowRecord {
     active: bool,
 }
 
+fn window_bounds(dictionary: CFDictionaryRef) -> Option<Rect> {
+    let value = dictionary_value(dictionary, "kCGWindowBounds")?;
+    let mut rect = CGRect::default();
+    if unsafe { CGRectMakeWithDictionaryRepresentation(value as CFDictionaryRef, &mut rect) } == 0
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+    {
+        return None;
+    }
+    Some(Rect {
+        origin: Point {
+            x: rect.origin.x,
+            y: rect.origin.y,
+        },
+        size: Size {
+            width: rect.size.width,
+            height: rect.size.height,
+        },
+    })
+}
+
 fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
     let windows = unsafe {
         CGWindowListCopyWindowInfo(
@@ -4768,19 +4891,9 @@ fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
         if process_id <= 0 || layer != 0 || !onscreen {
             continue;
         }
-        let Some(bounds_value) = dictionary_value(dictionary, "kCGWindowBounds") else {
+        let Some(bounds) = window_bounds(dictionary) else {
             continue;
         };
-        let mut rect = CGRect::default();
-        if unsafe {
-            CGRectMakeWithDictionaryRepresentation(bounds_value as CFDictionaryRef, &mut rect)
-        } == 0
-        {
-            continue;
-        }
-        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
-            continue;
-        }
         let title = dictionary_string(dictionary, "kCGWindowName").unwrap_or_default();
         let owner_name =
             dictionary_string(dictionary, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".into());
@@ -4789,16 +4902,7 @@ fn enumerate_window_records() -> Result<Vec<WindowRecord>, ComputerError> {
             title,
             owner_name,
             process_id: process_id as u32,
-            bounds: Rect {
-                origin: Point {
-                    x: rect.origin.x,
-                    y: rect.origin.y,
-                },
-                size: Size {
-                    width: rect.size.width,
-                    height: rect.size.height,
-                },
-            },
+            bounds,
             active: false,
         });
     }
@@ -4933,53 +5037,51 @@ fn cf_string(value: CFTypeRef) -> Option<String> {
     })
 }
 
-unsafe fn image_to_bgra(image: CGImageRef) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
+unsafe fn image_to_bgra(image: CGImageRef) -> Result<NativeCapture, ComputerError> {
     let width = CGImageGetWidth(image);
     let height = CGImageGetHeight(image);
-    let source_stride = CGImageGetBytesPerRow(image);
-    let provider = CGImageGetDataProvider(image);
-    if width == 0 || height == 0 || provider.is_null() || source_stride < width.saturating_mul(4) {
+    let length = width.saturating_mul(height).saturating_mul(4);
+    if length == 0 || length > FRAME_STORE_MAX_BYTES {
         return Err(ComputerError::Backend(
-            "macOS display image has invalid pixel data".into(),
+            "invalid macOS image dimensions".into(),
         ));
     }
-    let data = CGDataProviderCopyData(provider);
-    if data.is_null() {
-        return Err(ComputerError::AccessDenied(
-            "display pixel data is unavailable; grant Screen Recording permission".into(),
-        ));
-    }
-    let length = CFDataGetLength(data);
-    let pointer = CFDataGetBytePtr(data);
-    if pointer.is_null() || length < (source_stride.saturating_mul(height)) as isize {
-        CFRelease(data);
+    // A CGImage's backing store can use a display color profile, row padding
+    // and different alpha/channel layouts. Render directly into packed sRGB
+    // BGRA instead of assuming the provider bytes have the desired format.
+    const BGRA: u32 = 0x2000 | 2; // 32Little | PremultipliedFirst
+    let mut pixels = vec![0u8; length];
+    let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if space.is_null() {
         return Err(ComputerError::Backend(
-            "macOS display image pixel buffer is truncated".into(),
+            "sRGB color space unavailable".into(),
         ));
     }
-    let bitmap_info = CGImageGetBitmapInfo(image);
-    let byte_order = bitmap_info & 0x7000;
-    let mut bgra = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
-    for y in 0..height {
-        let source = std::slice::from_raw_parts(pointer.add(y * source_stride), source_stride);
-        let destination = &mut bgra[y * width * 4..(y + 1) * width * 4];
-        for x in 0..width {
-            let pixel = &source[x * 4..x * 4 + 4];
-            let out = &mut destination[x * 4..x * 4 + 4];
-            if byte_order == 0x2000 {
-                out.copy_from_slice(&[pixel[3], pixel[2], pixel[1], pixel[0]]);
-            } else {
-                out.copy_from_slice(pixel);
-            }
-        }
+    let context = CGBitmapContextCreate(
+        pixels.as_mut_ptr().cast(),
+        width,
+        height,
+        8,
+        width * 4,
+        space,
+        BGRA,
+    );
+    CGColorSpaceRelease(space);
+    if context.is_null() {
+        return Err(ComputerError::Backend(
+            "cannot create macOS capture bitmap".into(),
+        ));
     }
-    CFRelease(data);
-    Ok((
-        bgra,
-        width as u32,
-        height as u32,
-        width.saturating_mul(4) as u32,
-    ))
+    let bounds = CGRect {
+        origin: CGPoint::default(),
+        size: CGSize {
+            width: width as f64,
+            height: height as f64,
+        },
+    };
+    CGContextDrawImage(context, bounds, image);
+    CGContextRelease(context);
+    Ok((pixels, width as u32, height as u32, (width * 4) as u32))
 }
 
 fn capture_native_display_core(display_id: u32) -> Result<(Vec<u8>, u32, u32, u32), ComputerError> {
@@ -5406,6 +5508,7 @@ fn is_global_keyboard_action(action: &ComputerAction) -> bool {
 
 fn action_name(action: &ComputerAction) -> &'static str {
     match action {
+        ComputerAction::DeliverFiles { .. } => "deliver_files",
         ComputerAction::FocusWindow { .. } => "focus_window",
         ComputerAction::MovePointer { .. } => "move_pointer",
         ComputerAction::Click { .. } => "click",
@@ -6130,7 +6233,7 @@ impl MacNativeBackend {
             input: CapabilityInputProfile {
                 pointer: CapabilityAssessment::supported(
                     CapabilitySource::Probed,
-                    "CoreGraphics CGEvent pointer input; Accessibility permission required",
+                    "Accessibility permission required. Background right-click needs AXShowMenu. A two-point left drag can adjust a horizontal or vertical writable AXSlider or move an AXScrollBar thumb onto its page track. Other drag-and-drop requires foreground input.",
                 ),
                 keyboard: CapabilityAssessment::supported(
                     CapabilitySource::Probed,

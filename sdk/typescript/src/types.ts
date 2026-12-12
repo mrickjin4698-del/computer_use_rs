@@ -59,6 +59,22 @@ export interface ExecuteOptions {
   fallback_policy?: "allow" | "deny" | "require_explicit";
 }
 
+export interface DesktopFileOptions {
+  window_id: string;
+  /** 1–32 absolute paths under the desktop file root authorized by the host. */
+  files: readonly string[];
+}
+
+export interface DesktopFileReceipt {
+  final_outcome: "performed";
+  fallback_used: false;
+  verification: { verified: boolean; detail: string };
+}
+
+export type ScreenshotOptions =
+  | { screen_id?: string; window_id?: never }
+  | { screen_id?: never; window_id: string };
+
 export interface ObserveOptions {
   window_id?: string;
   semantic?: boolean;
@@ -67,6 +83,8 @@ export interface ObserveOptions {
   display_metadata?: boolean;
   include_screenshot?: boolean;
   screenshot_metadata?: boolean;
+  /** Default images cover the display. Window capture requires window_id on macOS and Windows. */
+  screenshot_scope?: "display" | "window";
   max_depth?: number;
   max_elements?: number;
   compact?: boolean;
@@ -128,8 +146,9 @@ interface BrowserRefInfo {
   ref: string; role: string; name: string; frame_depth: number; shadow_depth: number;
 }
 export interface BrowserContentRef extends BrowserRefInfo { origin?: string }
+export type BrowserRefAction = "click" | "pointer" | "type" | "press_key" | "upload" | "drop_files" | "download";
 export interface BrowserRef extends BrowserRefInfo, Fields {
-  actions: string[];
+  actions: BrowserRefAction[];
   pointer_kinds?: string[];
   multiple?: boolean;
 }
@@ -156,6 +175,7 @@ export type BrowserStateOptions = BrowserPage & {
   | { query?: never; wait_ms?: never; scope_ref?: never; continuation?: never }
 );
 export interface BrowserElement extends BrowserPage { ref: string }
+export interface BrowserUploadOptions extends BrowserElement { files: readonly string[] }
 export interface BrowserInput extends BrowserElement {
   /** Wait for a stable, actionable element for up to 10000 ms. Defaults to 1000. */
   wait_ms?: number;
@@ -198,9 +218,11 @@ export type BrowserDialogOptions = BrowserPage & (
 export interface Health extends Fields {
   ready: boolean; initialized: boolean; session_open: boolean; session_count: number;
   sidecar_pid: number; input_monitor_available: boolean; background_only_supported: boolean;
+  window_capture_supported?: boolean;
   approval_profile: "conservative" | "balanced" | "autonomous";
 }
 export interface Frame extends Fields {
+  capture_scope?: "display" | "window";
   frame_id: string; display_id: string | null; width: number; height: number; format: string;
   capture_id?: string; capture_window_id?: string; desktop_origin: Point; pixel_to_desktop_scale: Point | null;
 }

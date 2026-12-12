@@ -17,7 +17,8 @@ use alice_computer_use_sidecar_protocol::{
     FrameCaptureParams, FrameCaptureResult, FrameEncodeRequest, FrameEncodeResult, FrameIdParams,
     HealthResult, HelloResult, RpcError, RpcRequest, ScreenshotParams, SemanticActionParams,
     SemanticObserveParams, SemanticValidateParams, SessionCleanupResult, SessionParams,
-    SessionResult, ShutdownResult, BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
+    SessionResult, ShutdownResult, WindowFrameCaptureParams, WindowFrameCaptureResult,
+    BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -387,6 +388,7 @@ struct WindowMap {
     next_id: u64,
     public_to_backend: HashMap<WindowId, WindowId>,
     backend_to_public: HashMap<String, WindowId>,
+    owners: HashMap<WindowId, Option<u32>>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -399,6 +401,7 @@ impl WindowMap {
             next_id: 1,
             public_to_backend: HashMap::new(),
             backend_to_public: HashMap::new(),
+            owners: HashMap::new(),
         }
     }
 
@@ -418,13 +421,37 @@ impl WindowMap {
         public_id
     }
 
+    fn observed_id(&mut self, id: &WindowId, pid: Option<u32>) -> WindowId {
+        if self
+            .owners
+            .insert(id.clone(), pid)
+            .is_some_and(|prior| prior != pid)
+        {
+            if let Some(expired) = self.backend_to_public.remove(id.as_str()) {
+                self.public_to_backend.remove(&expired);
+            }
+        }
+        self.public_id(id)
+    }
+
     fn backend_id(&self, public_id: &WindowId) -> Result<WindowId, RpcError> {
-        self.public_to_backend
+        let id = self
+            .public_to_backend
             .get(public_id)
             .cloned()
             .ok_or_else(|| {
                 RpcError::new("INVALID_WINDOW", "window id is not valid for this session")
-            })
+            })?;
+        #[cfg(windows)]
+        if let Some(owner) = self.owners.get(&id) {
+            if owner.is_none() || WinNativeBackend::window_owner_pid(&id) != *owner {
+                return Err(RpcError::new(
+                    "INVALID_WINDOW",
+                    "observed window owner changed",
+                ));
+            }
+        }
+        Ok(id)
     }
 }
 
@@ -541,6 +568,11 @@ async fn handle_request(
                 &HealthResult {
                     ready: true,
                     initialized: true,
+                    #[cfg(windows)]
+                    window_capture_supported: WinNativeBackend::window_capture_supported(),
+                    #[cfg(target_os = "macos")]
+                    window_capture_supported: true,
+                    background_only_supported: true,
                     session_count: state.sessions.len(),
                     pid: process::id(),
                     security: state.runtime.security_context().await.ok(),
@@ -734,6 +766,27 @@ async fn handle_request(
             }
             Err(error) => error_response(request_id, error),
         },
+        "frame.capture_window" => {
+            match params::<WindowFrameCaptureParams>(&request).and_then(|params| {
+                let session = session(state, &params.session_id)?;
+                let native = backend_window_id(state, &params.session_id, &params.window_id)?;
+                Ok((session, native, params.window_id))
+            }) {
+                Ok((session, native, window_id)) => {
+                    match session.capture_window_frame(&native).await {
+                        Ok(metadata) => ok_response(
+                            request_id,
+                            &WindowFrameCaptureResult {
+                                window_id,
+                                metadata,
+                            },
+                        ),
+                        Err(error) => error_response(request_id, sidecar_computer_error(error)),
+                    }
+                }
+                Err(error) => error_response(request_id, error),
+            }
+        }
         "frame.capture" => match params::<FrameCaptureParams>(&request).and_then(|params| {
             session(state, &params.session_id).map(|session| (session, params.display_id))
         }) {
@@ -914,7 +967,7 @@ fn public_windows(
     windows
         .into_iter()
         .map(|mut window| {
-            window.id = map.public_id(&window.id);
+            window.id = map.observed_id(&window.id, window.process_id);
             window
         })
         .collect()
@@ -1124,6 +1177,7 @@ fn public_action(mut action: ComputerAction, map: &mut WindowMap) -> ComputerAct
         target.as_ref().map(|window_id| map.public_id(window_id))
     };
     match &mut action {
+        ComputerAction::DeliverFiles { files, .. } => files.clear(),
         ComputerAction::TypeText { target, .. }
         | ComputerAction::KeyPress { target, .. }
         | ComputerAction::Hotkey { target, .. }
@@ -1232,6 +1286,34 @@ fn capability_info(capability: alice_computer_use_runtime::Capability) -> Capabi
 #[cfg(test)]
 mod tests {
     use super::RequestReplayWindow;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn public_file_receipts_remove_sensitive_paths() {
+        use super::{public_action, ComputerAction, ComputerSessionId, WindowMap};
+        let mut map = WindowMap::new(&ComputerSessionId::new("delivery"));
+        let action = ComputerAction::DeliverFiles {
+            files: vec!["private-name".into()],
+            destination: alice_computer_use_core::FileDestination::OpenDocuments,
+        };
+        let receipt = serde_json::to_string(&public_action(action, &mut map)).unwrap();
+        assert!(!receipt.contains("private-name"));
+        assert!(receipt.contains("OpenDocuments"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn recycled_window_handle_expires_the_old_public_id() {
+        use super::{ComputerSessionId, WindowId, WindowMap};
+        let mut map = WindowMap::new(&ComputerSessionId::new("windows"));
+        let handle = WindowId::new("123");
+        let first = map.observed_id(&handle, Some(7));
+        assert_eq!(map.observed_id(&handle, Some(7)), first);
+        let second = map.observed_id(&handle, Some(9));
+        assert_ne!(first, second);
+        assert_eq!(map.backend_id(&first).unwrap_err().code, "INVALID_WINDOW");
+        assert_ne!(map.observed_id(&handle, Some(7)), first);
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]

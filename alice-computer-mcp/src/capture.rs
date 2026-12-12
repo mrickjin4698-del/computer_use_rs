@@ -6,8 +6,8 @@ use super::{
 };
 use alice_computer_use_broker::ObservationBaseline;
 use alice_computer_use_core::{
-    CaptureFrameMetadata, FrameEncoding, FrameMetadataResult, FrameState, ScreenId, Screenshot,
-    Window, WindowId,
+    CaptureFrameMetadata, CoordinateSpace, FrameEncoding, FrameMetadataResult, FrameState,
+    ScreenId, Screenshot, Window, WindowId,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
@@ -15,9 +15,17 @@ use std::time::{Duration, Instant};
 
 const CAPTURE_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CaptureScope {
+    Display,
+    Window,
+}
+
 pub(super) struct CaptureStart {
     started: Instant,
     baseline: ObservationBaseline,
+    scope: CaptureScope,
 }
 
 pub(super) struct CaptureBinding {
@@ -36,7 +44,44 @@ fn stale(message: &str) -> Value {
     )
 }
 
+fn same_window(previous: &Window, current: &Window) -> bool {
+    current.id == previous.id
+        && current.process_id == previous.process_id
+        && current.bounds == previous.bounds
+        && current.screen_id == previous.screen_id
+        && current.security == previous.security
+        && current.active == previous.active
+}
+
+fn foreground(windows: &[Window]) -> Option<WindowId> {
+    windows.iter().find(|w| w.active).map(|w| w.id.clone())
+}
+
+fn matches_window(frame: &CaptureFrameMetadata, target: &Window) -> bool {
+    let Some(scale) = frame.pixel_to_desktop_scale else {
+        return false;
+    };
+    let bounds = &target.bounds;
+    let fits = |pixels: u32, size: f64, ratio: f64| {
+        pixels > 0 && size > 0.0 && ratio > 0.0 && (pixels as f64 - size * ratio).abs() <= 0.5
+    };
+    !frame.stale_topology
+        && frame.coordinate_space == CoordinateSpace::ScreenshotPixel
+        && bounds.space == CoordinateSpace::DesktopPhysical
+        && target
+            .screen_id
+            .as_ref()
+            .is_none_or(|id| id == &frame.display_id)
+        && frame.desktop_origin == bounds.point
+        && fits(frame.width, bounds.extent.width, scale.x)
+        && fits(frame.height, bounds.extent.height, scale.y)
+}
+
 impl CaptureBinding {
+    pub(super) fn scope(&self) -> CaptureScope {
+        self.start.scope
+    }
+
     pub(super) fn target_id(&self) -> WindowId {
         self.target.id.clone()
     }
@@ -47,14 +92,7 @@ impl CaptureBinding {
         foreground: Option<WindowId>,
     ) -> Result<(), Value> {
         if self.foreground != foreground
-            || !target.is_some_and(|window| {
-                window.id == self.target.id
-                    && window.process_id == self.target.process_id
-                    && window.bounds == self.target.bounds
-                    && window.screen_id == self.target.screen_id
-                    && window.security == self.target.security
-                    && window.active == self.target.active
-            })
+            || !target.is_some_and(|window| same_window(&self.target, window))
         {
             return Err(stale("The target or foreground window changed"));
         }
@@ -111,10 +149,11 @@ impl EncodedFrame {
 }
 
 impl McpServer {
-    pub(super) fn begin_capture(&self) -> CaptureStart {
+    pub(super) fn begin_capture(&self, scope: CaptureScope) -> CaptureStart {
         CaptureStart {
             started: Instant::now(),
             baseline: self.broker.observation_baseline(),
+            scope,
         }
     }
 
@@ -162,10 +201,7 @@ impl McpServer {
         {
             return Err(stale("Encoded image does not match its frame"));
         }
-        let foreground = windows
-            .iter()
-            .find(|window| window.active)
-            .map(|w| w.id.clone());
+        let foreground = foreground(windows);
         let target = requested
             .or(foreground.as_ref())
             .and_then(|id| windows.iter().find(|window| &window.id == id));
@@ -175,6 +211,7 @@ impl McpServer {
             encoded.cache_hit,
             encoded.encode_micros,
         );
+        metadata["capture_scope"] = json!(start.scope);
         let binding = target.map(|window| {
             // Native frame counters restart with the sidecar. Include both
             // session identity and host generation in the public reference.
@@ -202,13 +239,55 @@ impl McpServer {
         })
     }
 
+    pub(super) fn window_frame(
+        &self,
+        session: &BrokerSessionRef,
+        windows: &[Window],
+        id: &WindowId,
+    ) -> Result<CaptureFrameMetadata, Value> {
+        let target = windows.iter().find(|w| &w.id == id).ok_or_else(|| {
+            tool_error("INVALID_WINDOW", "window_id is not current in this session")
+        })?;
+        let frame = self
+            .broker
+            .capture_window_frame(session, id)
+            .map_err(|error| tool_broker_error(&error))?;
+        let current = self
+            .broker
+            .window_list(session)
+            .map_err(|error| tool_broker_error(&error))?;
+        if !matches_window(&frame, target)
+            || !current.iter().any(|w| same_window(target, w))
+            || foreground(windows) != foreground(&current)
+        {
+            return Err(stale(
+                "Window geometry, identity or foreground changed during capture",
+            ));
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn capture_encoded_window(
+        &self,
+        session: &BrokerSessionRef,
+        id: &WindowId,
+    ) -> Result<EncodedFrame, Value> {
+        let start = self.begin_capture(CaptureScope::Window);
+        let windows = self
+            .broker
+            .window_list(session)
+            .map_err(|error| tool_broker_error(&error))?;
+        let frame = self.window_frame(session, &windows, id)?;
+        self.encode_observed_frame(session, start, &frame, &windows, Some(id))
+    }
+
     pub(super) fn capture_encoded_frame(
         &self,
         session: &BrokerSessionRef,
         screen_id: Option<ScreenId>,
         target: Option<&WindowId>,
     ) -> Result<EncodedFrame, Value> {
-        let start = self.begin_capture();
+        let start = self.begin_capture(CaptureScope::Display);
         let (windows, frame) = if let Some(screen_id) = screen_id {
             let windows = self
                 .broker
@@ -251,7 +330,7 @@ mod tests {
                 generation: 2,
                 owner: server.owner.clone(),
             },
-            start: server.begin_capture(),
+            start: server.begin_capture(CaptureScope::Display),
             frame,
             target: Window {
                 id: "window".into(),
@@ -265,6 +344,50 @@ mod tests {
             },
             foreground: Some("window".into()),
         }
+    }
+
+    #[test]
+    fn invalid_scope_cannot_fall_through_to_the_primary_display() {
+        let server = McpServer::new("missing-test-sidecar".into());
+        for args in [
+            json!({"window_id":null}),
+            json!({"window_id":" "}),
+            json!({"window_id":2}),
+            json!({"screen_id":null}),
+            json!({"window_id":"w","screen_id":"d"}),
+        ] {
+            let error = server.screenshot(args);
+            assert_eq!(
+                error["structuredContent"]["error"]["code"],
+                "INVALID_ARGUMENTS"
+            );
+        }
+    }
+
+    #[test]
+    fn window_frame_must_cover_exactly_its_target_in_desktop_units() {
+        let server = McpServer::new("missing-test-sidecar".into());
+        let CaptureBinding {
+            mut frame,
+            mut target,
+            ..
+        } = binding(&server);
+        target.bounds.point = frame.desktop_origin;
+        frame.pixel_to_desktop_scale = Some(alice_computer_use_core::DpiScale { x: 2.0, y: 2.0 });
+        target.bounds.extent.width = frame.width as f64 / 2.0;
+        target.bounds.extent.height = frame.height as f64 / 2.0;
+        assert!(matches_window(&frame, &target));
+        target.screen_id = Some("other".into());
+        assert!(!matches_window(&frame, &target));
+        target.screen_id = Some(frame.display_id.clone());
+        frame.width += 1;
+        assert!(!matches_window(&frame, &target));
+        frame.width -= 1;
+        frame.desktop_origin.x += 1.0;
+        assert!(!matches_window(&frame, &target));
+        frame.desktop_origin.x -= 1.0;
+        frame.pixel_to_desktop_scale = None;
+        assert!(!matches_window(&frame, &target));
     }
 
     #[test]

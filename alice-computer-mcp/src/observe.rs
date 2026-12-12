@@ -1,7 +1,8 @@
 //! Bounded semantic reads. Only the final tree is serialized and only the
 //! final desktop observation can capture a frame.
 use super::{
-    tool_broker_error, tool_error, tool_success_with_image, BrokerSessionRef, McpServer, ObjectArgs,
+    tool_broker_error, tool_error, tool_success_with_image, BrokerSessionRef, CaptureScope,
+    McpServer, ObjectArgs,
 };
 use alice_computer_use_core::{
     ComputerElement, ComputerObservation, SemanticCapabilities, SemanticObservation, Window,
@@ -182,6 +183,22 @@ impl McpServer {
         let semantic = args.boolean("semantic", false)?;
         let include_screenshot = args.boolean("include_screenshot", false)?;
         let screenshot_metadata = args.boolean("screenshot_metadata", false)? || include_screenshot;
+        let scope = match args.value.get("screenshot_scope") {
+            None => CaptureScope::Display,
+            Some(value) if value == "display" => CaptureScope::Display,
+            Some(value) if value == "window" => {
+                if !screenshot_metadata
+                    || window_id
+                        .as_ref()
+                        .is_none_or(|id| id.as_str().trim().is_empty())
+                {
+                    return Err(invalid("Window capture requires window_id and include_screenshot or screenshot_metadata"));
+                }
+                CaptureScope::Window
+            }
+            Some(_) => return Err(invalid("screenshot_scope must be display or window")),
+        };
+        let capture_display = screenshot_metadata && scope == CaptureScope::Display;
         let display_metadata = args.boolean("display_metadata", false)? || screenshot_metadata;
         let capabilities = args.boolean("capabilities", false)?;
         let limits = args.limits()?;
@@ -200,8 +217,9 @@ impl McpServer {
             return Err(invalid("wait_ms requires a query and must be 0..10000"));
         }
         let session = self.session()?;
-        let mut capture_start = (include_screenshot && wait_ms == 0).then(|| self.begin_capture());
-        let mut observation = self.desktop(&session, screenshot_metadata && wait_ms == 0)?;
+        let mut capture_start =
+            (include_screenshot && wait_ms == 0).then(|| self.begin_capture(scope));
+        let mut observation = self.desktop(&session, capture_display && wait_ms == 0)?;
         let mut target_window = current_window(&observation.windows, window_id.as_ref())?;
 
         // A platform capability probe may itself walk the tree. Keep it
@@ -234,17 +252,23 @@ impl McpServer {
         if wait_ms > 0 {
             // Never attach pre-wait pixels to a post-wait element. Re-check
             // the window as it may have closed or moved while polling.
-            capture_start = include_screenshot.then(|| self.begin_capture());
-            observation = self.desktop(&session, screenshot_metadata)?;
+            capture_start = include_screenshot.then(|| self.begin_capture(scope));
+            observation = self.desktop(&session, capture_display)?;
             target_window = current_window(&observation.windows, window_id.as_ref())?;
         }
-        if display_metadata && !screenshot_metadata {
+        if display_metadata && !capture_display {
             let topology = self
                 .broker
                 .display_topology(&session)
                 .map_err(|e| tool_broker_error(&e))?;
             observation.screens.clone_from(&topology.displays);
             observation.display_topology = Some(topology);
+        }
+        if scope == CaptureScope::Window {
+            let target =
+                target_window.ok_or_else(|| invalid("Window capture requires window_id"))?;
+            observation.frame =
+                Some(self.window_frame(&session, &observation.windows, &target.id)?);
         }
         let output = if let Some(start) = capture_start {
             let frame = observation
@@ -265,7 +289,7 @@ impl McpServer {
             if let Some(encoded) = &output {
                 return encoded.metadata.clone();
             }
-            json!({
+            let mut metadata = json!({
                 "width": value.width,
                 "height": value.height,
                 "format": "bgra8",
@@ -281,7 +305,12 @@ impl McpServer {
                 "pixel_to_desktop_scale": value.pixel_to_desktop_scale,
                 "captured_at": value.captured_at,
                 "stale_topology": value.stale_topology,
-            })
+                "capture_scope": scope,
+            });
+            if scope == CaptureScope::Window {
+                metadata["capture_window_id"] = json!(window_id);
+            }
+            metadata
         });
         let mut structured = json!({
             "session_id": session.computer_session_id,
@@ -323,6 +352,11 @@ mod tests {
         let server = McpServer::new(PathBuf::from("unused-observation-sidecar"));
         for args in [
             json!({"compact":true}),
+            json!({"screenshot_scope":"window","include_screenshot":true}),
+            json!({"screenshot_scope":"window","window_id":"w"}),
+            json!({"screenshot_scope":"window","window_id":" ","screenshot_metadata":true}),
+            json!({"screenshot_scope":"other","include_screenshot":true}),
+            json!({"screenshot_scope":null,"include_screenshot":true}),
             json!({"window_id":"w","query":{"role":"AXButton"}}),
             json!({"semantic":true,"window_id":"w","query":{}}),
             json!({"semantic":true,"window_id":"w","query":{"text":"   "}}),

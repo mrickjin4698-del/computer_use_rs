@@ -1,6 +1,7 @@
 //! A snapshot owns an isolated-world object and, for opted-in remote frames,
 //! the exact iframe owner that led to that object.
 //! Re-resolve references on that object only, never by selector or by index.
+mod drop_files;
 mod keys;
 mod scopes;
 mod stability;

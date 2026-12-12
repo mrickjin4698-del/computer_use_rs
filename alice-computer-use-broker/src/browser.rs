@@ -142,6 +142,12 @@ mod tests {
                 reference: "r".into(),
                 files: vec![],
             },
+            Request::BrowserDropFiles {
+                target_id: "a".into(),
+                tab_id: "b".into(),
+                reference: "r".into(),
+                files: vec![],
+            },
             Request::BrowserDownload {
                 target_id: "a".into(),
                 tab_id: "b".into(),

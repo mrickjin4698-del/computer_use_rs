@@ -98,6 +98,17 @@ impl Snapshot {
                 ..
             } => (reference, kind, destination_ref),
         };
+        self.wait_for_targets(cdp, source, kind, destination, wait_ms)
+    }
+
+    pub(super) fn wait_for_targets(
+        &self,
+        cdp: &mut Transport,
+        source: &str,
+        kind: &str,
+        destination: Option<&str>,
+        wait_ms: u32,
+    ) -> Result<Value> {
         let args = json!([{"value":source},{"value":kind},{"value":destination}]);
         let count = if destination.is_some() { 2 } else { 1 };
         poll(wait_ms, || self.sample(cdp, &args, count))

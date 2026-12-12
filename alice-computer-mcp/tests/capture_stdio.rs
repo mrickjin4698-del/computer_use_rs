@@ -1,8 +1,8 @@
 //! Exercise the production MCP process, broker, client and framed JSON using
 //! this test executable as the sidecar. Never access pixels or inject input.
 use alice_computer_use_sidecar_protocol::{
-    decode_json, ok_response, read_frame, write_frame, RpcRequest, BACKEND_NAME,
-    CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
+    decode_json, error_response, ok_response, read_frame, write_frame, RpcError, RpcRequest,
+    BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use std::{
@@ -99,11 +99,23 @@ fn sidecar() {
                         "dpi":{"x":1,"y":1},"scale":{"x":1,"y":1}}]
                 })
             }
-            "observe" | "frame.capture" => {
+            "frame.capture_window" if params["window_id"] == "denied" => {
+                let error = RpcError::new("ACCESS_DENIED", "no recording access");
+                write_frame(&mut output, &error_response(req.request_id, error)).unwrap();
+                continue;
+            }
+            "frame.capture_window" if params["window_id"] == "mismatched" => {
+                // Do not accept another window's valid frame, even with identical bounds.
+                json!({"metadata":frame,"window_id":"w"})
+            }
+            "observe" | "frame.capture" | "frame.capture_window" => {
                 count += 1;
                 encoded = false;
                 let display = if req.method == "observe" {
                     "primary"
+                } else if req.method == "frame.capture_window" {
+                    assert_eq!(params, json!({"session_id":"s", "window_id":"w"}));
+                    "secondary"
                 } else {
                     // A bound action must never issue an implicit recapture.
                     params["display_id"].as_str().unwrap()
@@ -115,6 +127,9 @@ fn sidecar() {
                     "pixel_to_desktop_scale":{"x":1,"y":1},"content_revision":count});
                 if req.method == "observe" {
                     json!({"session_id":"s","windows":[window(-1)],"active_window":"w","screens":[],"frame":frame})
+                } else if req.method == "frame.capture_window" {
+                    frame["frame_id"] = json!(format!("window-{count}"));
+                    json!({"metadata":frame,"window_id":"w"})
                 } else {
                     json!({"metadata":frame})
                 }
@@ -141,11 +156,21 @@ fn sidecar() {
                 json!({"screenshot":{"metadata":metadata,"bytes":PNG},"encoding":"png",
                     "cache_hit":false,"encode_micros":2,"transport_bytes":0})
             }
-            "window.list" => json!([window(if encoded && frame["display_id"] == "moved" {
-                5
-            } else {
-                -1
-            })]),
+            "window.list" => {
+                let x = if encoded && frame["display_id"] == "moved" {
+                    5
+                } else {
+                    -1
+                };
+                let mut windows = vec![window(x)];
+                for id in ["denied", "mismatched"] {
+                    let mut extra = window(-1);
+                    extra["active"] = json!(false);
+                    extra["id"] = json!(id);
+                    windows.push(extra);
+                }
+                json!(windows)
+            }
             "capability.probe" => profile(),
             "execution.perform" => {
                 // Synthetic success is only valid for this one exact binding.
@@ -160,7 +185,9 @@ fn sidecar() {
                 assert_eq!(at["display_id"], "secondary");
                 assert_eq!(at["frame_id"], frame["frame_id"]);
                 assert_eq!(at["point"], json!({"x":0.0,"y":0.0}));
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos")
+                    || frame["frame_id"].as_str().unwrap().starts_with("window-")
+                {
                     assert_eq!(request["execution_mode"], "background_only");
                 }
                 json!({
@@ -219,6 +246,15 @@ fn check_adapter(approval: bool) {
         serde_json::from_str::<Value>(&line).unwrap()["result"].take()
     };
     let health = call("computer_health", json!({}));
+    // An older peer omitting the capability must not advertise window support.
+    assert_eq!(
+        health["structuredContent"]["background_only_supported"],
+        false
+    );
+    assert_eq!(
+        health["structuredContent"]["window_capture_supported"],
+        false
+    );
     assert_eq!(
         health["structuredContent"]["approval_profile"],
         if approval {
@@ -253,6 +289,7 @@ fn check_adapter(approval: bool) {
     let screenshot = &observed["structuredContent"]["screenshot"];
     assert_eq!(screenshot["frame_id"], "frame-2");
     assert_eq!(screenshot["capture_window_id"], "w");
+    assert_eq!(screenshot["capture_scope"], "display");
     let id = screenshot["capture_id"].as_str().unwrap();
     assert!(observed["content"][0]["text"]
         .as_str()
@@ -422,6 +459,93 @@ fn check_adapter(approval: bool) {
         sizes[0], sizes[1], sizes[2]
     );
     assert!(sizes[1] < sizes[0] * 3 / 4 && sizes[2] < sizes[0] / 10);
+    for (id, code) in [
+        ("gone", "INVALID_WINDOW"),
+        ("denied", "ACCESS_DENIED"),
+        ("mismatched", "INVALID_RESPONSE"),
+    ] {
+        let failure = call("computer_screenshot", json!({"window_id":id}));
+        assert_eq!(
+            failure["structuredContent"]["error"]["code"], code,
+            "{failure}"
+        );
+        assert_eq!(failure["content"].as_array().unwrap().len(), 1);
+        assert_eq!(failure["content"][0]["type"], "text");
+    }
+    let info = call(
+        "computer_observe",
+        json!({
+            "window_id":"w", "screenshot_scope":"window", "screenshot_metadata":true
+        }),
+    );
+    let meta = &info["structuredContent"]["screenshot"];
+    assert_eq!(meta["capture_scope"], "window");
+    assert_eq!(meta["capture_window_id"], "w");
+    assert!(meta["capture_id"].is_null());
+    assert_eq!(info["content"].as_array().unwrap().len(), 1);
+    let scoped = call(
+        "computer_observe",
+        json!({
+            "window_id":"w", "screenshot_scope":"window", "include_screenshot":true,
+            "semantic":true, "query":{"text":"Save"}, "wait_ms":300
+        }),
+    );
+    let shot = &scoped["structuredContent"]["screenshot"];
+    assert_eq!(shot["capture_scope"], "window");
+    assert!(shot["frame_id"].as_str().unwrap().starts_with("window-"));
+    assert_eq!(scoped["content"][1]["data"], PNG);
+    let mismatch = call(
+        "computer_use",
+        json!({
+            "capture_id":shot["capture_id"], "window_id":"other",
+            "actions":[{"type":"click","x":0,"y":0}]
+        }),
+    );
+    assert_eq!(
+        mismatch["structuredContent"]["error"]["code"],
+        "STALE_CAPTURE"
+    );
+    let image = call("computer_screenshot", json!({"window_id":"w"}));
+    let mut args = json!({
+        "capture_id":image["structuredContent"]["metadata"]["capture_id"],
+        "actions":[{"type":"click","x":0,"y":0}]
+    });
+    let mut takeover = args.clone();
+    takeover["execution_mode"] = json!("takeover_only");
+    let denied = call("computer_use", takeover);
+    assert_eq!(
+        denied["structuredContent"]["error"]["code"],
+        "INVALID_ARGUMENTS"
+    );
+    let replay = call("computer_use", args.clone());
+    assert_eq!(
+        replay["structuredContent"]["error"]["code"],
+        "STALE_CAPTURE"
+    );
+    if cfg!(any(windows, target_os = "macos")) {
+        let image = call("computer_screenshot", json!({"window_id":"w"}));
+        let source = &image["structuredContent"]["metadata"];
+        args["capture_id"] = source["capture_id"].clone();
+        // No explicit mode. The fixture checks that this can only issue background input.
+        let action = call("computer_use", args);
+        let data = &action["structuredContent"];
+        if result["isError"] == false {
+            assert_eq!(action["isError"], false, "{action}");
+            assert_eq!(data["coordinate_frame_id"], source["frame_id"]);
+            assert_eq!(data["screenshot"]["capture_scope"], "window");
+            assert_eq!(data["screenshot"]["capture_window_id"], "w");
+            assert!(data["result_frame_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("window-"));
+            assert_ne!(data["screenshot"]["capture_id"], source["capture_id"]);
+        } else {
+            assert_eq!(
+                data["error"]["code"],
+                result["structuredContent"]["error"]["code"]
+            );
+        }
+    }
     mcp.stdin.take();
     assert!(mcp.wait().unwrap().success());
 }

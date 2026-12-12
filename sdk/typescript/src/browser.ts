@@ -97,7 +97,7 @@ export function decodeDesktop(result: Fields, page: BrowserPage): Result<Browser
 
 export function absolutePath(path: string): string {
   if (typeof path !== "string" || !isAbsolute(path) || /[\0\uD800-\uDFFF]/u.test(path)) {
-    throw new TypeError("An absolute UTF-8 browser file path is required");
+    throw new TypeError("An absolute UTF-8 file path is required");
   }
   return path;
 }

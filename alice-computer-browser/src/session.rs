@@ -21,6 +21,11 @@ use std::{
 
 pub(crate) const TAB_LIMIT: usize = 32;
 
+enum FileTarget {
+    Input,
+    DropZone,
+}
+
 #[derive(Default)]
 pub struct BrowserSession {
     browser: Option<Browser>,
@@ -424,21 +429,13 @@ impl Browser {
                 reference,
                 files,
                 ..
-            } => {
-                let (snapshot, session) = self.take_snapshot(&tab_id)?;
-                let selection = self.transfers.stage(&files)?;
-                let result =
-                    snapshot.upload(&mut self.transport, &session, &reference, &selection.files);
-                if result.is_ok() || result.as_ref().is_err_and(|e| e.outcome_unknown) {
-                    self.transfers.retain(selection);
-                }
-                result?;
-                return Ok(
-                    json!({"target_id":self.id,"tab_id":tab_id,"effect":"dispatched",
-                    "file_count":files.len()})
-                    .into(),
-                );
-            }
+            } => return self.send_files(&tab_id, &reference, &files, FileTarget::Input),
+            Request::BrowserDropFiles {
+                tab_id,
+                reference,
+                files,
+                ..
+            } => return self.send_files(&tab_id, &reference, &files, FileTarget::DropZone),
             Request::BrowserDownload {
                 tab_id,
                 reference,
@@ -586,6 +583,39 @@ impl Browser {
         Ok(json!({"target_id":self.id,"tab_id":id,"effect":"dispatched"}).into())
     }
 
+    fn send_files(
+        &mut self,
+        tab_id: &str,
+        reference: &str,
+        files: &[String],
+        target: FileTarget,
+    ) -> Result<Output> {
+        let (snapshot, session) = self.take_snapshot(tab_id)?;
+        let (selection, result) = match target {
+            FileTarget::Input => {
+                let staged = self.transfers.stage(files)?;
+                let result =
+                    snapshot.upload(&mut self.transport, &session, reference, &staged.files);
+                (staged, result)
+            }
+            FileTarget::DropZone => {
+                let staged = self.transfers.stage_drop(files)?;
+                let result =
+                    snapshot.drop_files(&mut self.transport, &session, reference, &staged.files);
+                (staged, result)
+            }
+        };
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.outcome_unknown) {
+            self.transfers.retain(selection);
+        }
+        result?;
+        Ok(
+            json!({"target_id":self.id,"tab_id":tab_id,"effect":"dispatched",
+                 "file_count":files.len()})
+            .into(),
+        )
+    }
+
     fn take_snapshot(&mut self, id: &str) -> Result<(Snapshot, String)> {
         self.require_unblocked(id)?;
         let tab = self.tabs.get_mut(id).ok_or_else(stale_tab)?;
@@ -657,6 +687,7 @@ impl Browser {
                 query: query.as_deref(),
                 limit,
                 allow_upload: self.transfers.can_upload(),
+                allow_drop: self.transfers.can_drop(),
                 allow_download: self.transfers.can_download(),
                 origins: &self.frame_origins,
             };

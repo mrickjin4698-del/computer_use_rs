@@ -12,13 +12,41 @@ listener = {}
 def handle(request):
     method = request["method"]
     if method == "initialize":
-        return {"protocolVersion": request["params"]["protocolVersion"]}
+        reply = {"protocolVersion": request["params"]["protocolVersion"]}
+        if sys.argv[1] != "legacy":
+            reply["capabilities"] = {"experimental": {"alice/windowCapture": {}}}
+        return reply
     params = request["params"]
     args = params["arguments"]
     name = params["name"]
     data = {"args": args, "name": name, "request": request["id"]}
     content = []
     failed = False
+    if name == "computer_execute" and args["intent"]["operation"] in ("open_files", "drop_files"):
+        intent = args["intent"]
+        operation = intent["operation"]
+        drop = operation == "drop_files"
+        assert args == {"execution_mode": "background_only", "strategy": "pixel_only",
+                        "fallback_policy": "deny", "intent": intent}
+        assert 1 <= len(intent["files"]) <= 32 and all(Path(f).is_absolute() for f in intent["files"])
+        assert intent == {"operation": operation, "target_window_id": "desk", "files": intent["files"],
+                          **({"x": 0, "y": 17.5} if drop else {})}
+        scenario = sys.argv[1]
+        backend = "win-native" if scenario.startswith("desktop_win") else "mac-native"
+        detail = f"backend={backend}; route=background_{operation}"
+        if scenario == "desktop_win_wrong_operation":
+            detail = "backend=win-native; route=background_open_files"
+        if scenario == "desktop_win_suffix":
+            detail += " private bytes"
+        data.update(final_outcome="performed", fallback_used=scenario == "desktop_fallback", verification={
+            "verified": not drop if scenario == "desktop_unverified" else drop,
+            "detail": "backend=private; route=background_drop_files" if scenario == "desktop_bad_route" else detail,
+        })
+        if scenario == "desktop_file_error":
+            failed = True
+            data["error"] = {"code": "ACTION_FAILED", "message": "private bytes " + intent["files"][0],
+                             "retryable": True, "outcome_unknown": True}
+            data["final_outcome"] = "outcome_unknown"
     if name == "computer_observe":
         data["semantic"] = {"elements": [{"id": "AX/测试:01"}]}
         data["query"] = {"matched_count": 1, "scanned_count": 2, "timed_out": False, "attempts": 1}
@@ -69,6 +97,9 @@ def handle(request):
                 "refs": [{"ref": "p1:7", "role": "textbox", "name": "Search", "actions": ["type"],
                           "frame_depth": 1, "shadow_depth": 1}],
             })
+            if sys.argv[1] == "drop":
+                data["snapshot"]["refs"].append({"ref": "p1:8", "role": "generic", "name": "Drop reports",
+                                                 "actions": ["drop_files"], "frame_depth": 0, "shadow_depth": 0})
             if "scope_ref" in args or "continuation" in args:
                 data["snapshot"].update(frame_origin="https://frame.example", content_refs=[])
             if "scope_ref" in args:
@@ -128,8 +159,10 @@ def handle(request):
                 page[0]["tab_id"] = "other"
             if scenario == "bad_origin":
                 page[0]["origin"] += "/sensitive"
-    elif name in ("browser_download", "browser_set_input_files"):
+    elif name in ("browser_download", "browser_set_input_files", "browser_drop_files"):
         scenario = sys.argv[1]
+        if scenario == "drop":
+            assert name == "browser_drop_files" and args["ref"] == "p1:8"
         data.update(target_id="other" if scenario == "wrong_target" else args["target_id"],
                     tab_id="other" if scenario == "wrong_tab" else args["tab_id"],
                     effect="dispatched", contents="private bytes")
@@ -140,7 +173,7 @@ def handle(request):
                         bytes=-1 if scenario == "wrong_bytes" else 0)
         else:
             assert set(args) == {"target_id", "tab_id", "ref", "files"}
-            assert all(Path(path).is_absolute() for path in args["files"])
+            assert 1 <= len(args["files"]) <= 32 and all(Path(path).is_absolute() for path in args["files"])
             data.update(file_count=0 if scenario == "wrong_count" else len(args["files"]))
         if scenario == "file_error":
             failed = True

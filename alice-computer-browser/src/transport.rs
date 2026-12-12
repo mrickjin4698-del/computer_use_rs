@@ -784,6 +784,7 @@ mod tests {
             "Browser.close",
             "Browser.setDownloadBehavior",
             "DOM.setFileInputFiles",
+            "Input.dispatchDragEvent",
             "Network.clearBrowserCache",
             "Page.setDownloadBehavior",
             "Runtime.evaluate",

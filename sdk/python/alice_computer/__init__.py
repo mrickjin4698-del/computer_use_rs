@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -22,12 +23,33 @@ _PROTOCOL = "2024-11-05"
 _EXE = ".exe" if os.name == "nt" else ""
 _Path = Union[str, os.PathLike]
 _Data = TypeVar("_Data", bound=Mapping[str, Any], covariant=True)
+_OMITTED: Any = object()
 
 
 def _mode(value: str) -> str:
     if value not in ("background_only", "background_preferred", "takeover_only"):
         raise ValueError("Invalid execution_mode")
     return value
+
+
+def _capture_target(value: Optional[str]) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Capture requires a non-empty ID")
+
+
+def _file_selection(files: Sequence[_Path]) -> list[str]:
+    if isinstance(files, (str, bytes)) or not isinstance(files, Sequence) or not 1 <= len(files) <= 32:
+        raise ValueError("Expected 1 to 32 files")
+    # Snapshot the selection before calling any user-defined __fspath__.
+    selected = tuple(files)
+    if not 1 <= len(selected) <= 32:
+        raise ValueError("Expected 1 to 32 files")
+    try:
+        return [_absolute_path(file) for file in selected]
+    except (OSError, TypeError, ValueError):
+        # A PathLike implementation may include private paths in its exception.
+        pass
+    raise ValueError("Expected absolute UTF-8 file paths")
 
 
 @dataclass(frozen=True)
@@ -86,6 +108,7 @@ class Computer:
         if sidecar_path is None:
             sidecar_path = os.path.join(os.path.dirname(mcp_path), "alice-computer" + _EXE)
         self._mode = _mode(execution_mode)
+        self._window_capture = False
         self._browser_binding: Optional[_BrowserBinding] = None
         self._stdio = Stdio([os.fspath(mcp_path), "--sidecar", os.fspath(sidecar_path)], timeout)
 
@@ -99,6 +122,9 @@ class Computer:
             })
             if result.get("protocolVersion") != _PROTOCOL:
                 raise TransportError("Unsupported MCP protocol version")
+            capabilities = result.get("capabilities")
+            experimental = capabilities.get("experimental") if isinstance(capabilities, dict) else None
+            self._window_capture = isinstance(experimental, dict) and isinstance(experimental.get("alice/windowCapture"), dict)
             self._stdio.request("notifications/initialized", {}, notification=True)
             return self
         except BaseException:
@@ -131,6 +157,10 @@ class Computer:
         return tools
 
     def _call(self, name: str, **arguments) -> Result:
+        scoped = ((name == "computer_screenshot" and "window_id" in arguments)
+                  or (name == "computer_observe" and arguments.get("screenshot_scope") == "window"))
+        if scoped and not self._window_capture:
+            raise ToolError({"error": {"code": "UNSUPPORTED", "message": "MCP lacks isolated window capture"}})
         desktop_action = name in ("computer_use", "computer_execute")
         inspecting = (name in ("browser_dialog", "browser_desktop") and arguments.get("action") == "inspect"
                       or name == "browser_events" and arguments.get("action") == "read")
@@ -159,7 +189,7 @@ class Computer:
             if name in ("browser_prepare", "browser_reconnect"):
                 self._browser_binding = _confirmed_binding(data, arguments, self._browser_binding)
                 return Result(data)
-            if name in ("browser_set_input_files", "browser_download"):
+            if name in ("browser_set_input_files", "browser_drop_files", "browser_download"):
                 return Result(_file_result(data, arguments))
             elif name == "browser_close":
                 if data.get("closed") is not True:
@@ -182,6 +212,15 @@ class Computer:
                     if png is not None or content["mimeType"] != "image/png":
                         raise ValueError
                     png = base64.b64decode(content["data"], validate=True)
+            if scoped:
+                frame = data["metadata" if name == "computer_screenshot" else "screenshot"]
+                if frame.get("capture_scope") != "window" or frame.get("capture_window_id") != arguments["window_id"]:
+                    raise ValueError
+                if name == "computer_screenshot" or arguments.get("include_screenshot"):
+                    if not png or not isinstance(frame.get("capture_id"), str) or not frame["capture_id"]:
+                        raise ValueError
+                elif png is not None:
+                    raise ValueError
             return Result(data, png)
         except (KeyError, TypeError, ValueError, AttributeError):
             self.close()
@@ -300,16 +339,26 @@ class Computer:
             failure = error._redacted()
         raise failure
 
+    def _browser_upload(
+        self, name: Literal["browser_set_input_files", "browser_drop_files"], *,
+        target_id: str, tab_id: str, ref: str, files: Sequence[_Path],
+    ) -> Result[BrowserUpload]:
+        return self._browser_file(
+            name, target_id=target_id, tab_id=tab_id, ref=ref,
+            files=_file_selection(files),
+        )
+
     def browser_set_input_files(
         self, *, target_id: str, tab_id: str, ref: str, files: Sequence[_Path],
     ) -> Result[BrowserUpload]:
         """Set an isolated browser file input to 1–32 host-approved files."""
-        if isinstance(files, (str, bytes)) or not isinstance(files, Sequence) or not 1 <= len(files) <= 32:
-            raise ValueError("Expected 1 to 32 upload files")
-        return self._browser_file(
-            "browser_set_input_files", target_id=target_id, tab_id=tab_id, ref=ref,
-            files=[_absolute_path(file) for file in files],
-        )
+        return self._browser_upload("browser_set_input_files", target_id=target_id, tab_id=tab_id, ref=ref, files=files)
+
+    def browser_drop_files(
+        self, *, target_id: str, tab_id: str, ref: str, files: Sequence[_Path],
+    ) -> Result[BrowserUpload]:
+        """Drop 1–32 approved file copies onto a main-document drop_files ref. Verify acceptance on the page."""
+        return self._browser_upload("browser_drop_files", target_id=target_id, tab_id=tab_id, ref=ref, files=files)
 
     def browser_download(
         self, *, target_id: str, tab_id: str, ref: str, destination_root: _Path,
@@ -449,22 +498,37 @@ class Computer:
         display_metadata: Optional[bool] = None,
         screenshot_metadata: bool = False,
         include_screenshot: bool = False,
+        screenshot_scope: Optional[Literal["display", "window"]] = None,
         max_depth: Optional[int] = None,
         max_elements: Optional[int] = None,
         compact: Optional[bool] = None,
         query: Optional[dict] = None,
         wait_ms: Optional[int] = None,
     ) -> Result:
-        """Read windows. Use display_metadata for display topology without a capture."""
+        """Use screenshot_scope="window" to isolate window_id on macOS or Windows. Default images cover the display."""
+        if screenshot_scope not in (None, "display", "window"):
+            raise ValueError("Invalid screenshot_scope")
+        if screenshot_scope == "window":
+            _capture_target(window_id)
+            if not (include_screenshot or screenshot_metadata):
+                raise ValueError("Window capture requires include_screenshot or screenshot_metadata")
         return self._call(
             "computer_observe", window_id=window_id, semantic=semantic,
             capabilities=capabilities, display_metadata=display_metadata,
-            screenshot_metadata=screenshot_metadata,
+            screenshot_metadata=screenshot_metadata, screenshot_scope=screenshot_scope,
             include_screenshot=include_screenshot, max_depth=max_depth,
             max_elements=max_elements, compact=compact, query=query, wait_ms=wait_ms,
         )
 
-    def screenshot(self, *, screen_id: Optional[str] = None) -> Result:
+    def screenshot(self, *, screen_id: Optional[str] = None, window_id: str = _OMITTED) -> Result:
+        """Capture a display or isolate one window on macOS and Windows, even when covered."""
+        if window_id is not _OMITTED:
+            _capture_target(window_id)
+            if screen_id is not None:
+                raise ValueError("Choose either window_id or screen_id")
+            return self._call("computer_screenshot", window_id=window_id)
+        if screen_id is not None:
+            _capture_target(screen_id)
         return self._call("computer_screenshot", screen_id=screen_id)
 
     def validate(self, *, window_id: Optional[str] = None, element_id: Optional[str] = None) -> Result:
@@ -505,6 +569,46 @@ class Computer:
             raise ValueError("click requires a capture_id from the current PNG")
         return self.act([{"type": "click", "x": x, "y": y, "button": button}], capture_id=capture_id,
                         window_id=window_id, browser_target_id=browser_target_id, browser_tab_id=browser_tab_id)
+
+    def open_files(self, *, window_id: str, files: Sequence[_Path]) -> Result:
+        """Ask the running app owning window_id to open approved file copies."""
+        return self._desktop_files("open_files", window_id, files)
+
+    def drop_files(self, *, window_id: str, files: Sequence[_Path], x: float, y: float) -> Result:
+        """Deliver copies to a receiver at window-local points on macOS or physical pixels on Windows."""
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in (x, y)):
+            raise ValueError("Expected finite non-negative window coordinates")
+        return self._desktop_files("drop_files", window_id, files, x=x, y=y)
+
+    def _desktop_files(
+        self, operation: Literal["open_files", "drop_files"], window_id: str,
+        files: Sequence[_Path], **point: float,
+    ) -> Result:
+        if not isinstance(window_id, str) or not window_id.strip():
+            raise ValueError("Desktop file delivery requires a window_id")
+        intent = {"operation": operation, "target_window_id": window_id, "files": _file_selection(files), **point}
+        try:
+            receipt = self.execute(
+                intent, execution_mode="background_only", strategy="pixel_only", fallback_policy="deny",
+            )
+        except ToolError as error:
+            failure = error._redacted()
+        else:
+            verified = operation == "drop_files"
+            data = receipt.data
+            verification = data.get("verification")
+            detail = verification.get("detail") if isinstance(verification, dict) else None
+            if (data.get("final_outcome") != "performed" or data.get("fallback_used") is not False
+                    or "error" in data or data.get("outcome_unknown") or receipt.png is not None
+                    or not isinstance(verification, dict) or verification.get("verified") is not verified
+                    or detail not in (f"backend=mac-native; route=background_{operation}",
+                                      f"backend=win-native; route=background_{operation}")):
+                self.close()
+                raise TransportError("Invalid desktop file receipt", outcome_unknown=True)
+            # Only return the confirmation. An adapter can echo paths in other fields.
+            return Result({"final_outcome": "performed", "fallback_used": False,
+                           "verification": {"detail": detail, "verified": verified}})
+        raise failure
 
     def execute(
         self,

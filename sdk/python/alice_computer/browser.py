@@ -133,8 +133,11 @@ class BrowserContentRef(_BrowserRefInfo, total=False):
     origin: str
 
 
+BrowserRefAction = Literal["click", "pointer", "type", "press_key", "upload", "drop_files", "download"]
+
+
 class BrowserRef(_BrowserRefInfo, _BrowserRefOptions):
-    actions: list[str]
+    actions: list[BrowserRefAction]
 
 
 class BrowserCoverage(TypedDict):
@@ -309,11 +312,11 @@ def _check_snapshot_options(
 def _absolute_path(value: Union[str, os.PathLike]) -> str:
     path = os.fspath(value)
     if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
-        raise ValueError("An absolute browser file path is required")
+        raise ValueError("An absolute file path is required")
     try:
         path.encode("utf-8")
     except UnicodeEncodeError:
-        raise ValueError("Invalid UTF-8 browser file path") from None
+        raise ValueError("Invalid UTF-8 file path") from None
     return path
 
 

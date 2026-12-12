@@ -41,7 +41,7 @@ impl AxElement {
         self.0
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         unsafe { CFEqual(self.0, other.0) != 0 }
     }
 
@@ -74,7 +74,17 @@ impl AxElement {
         target: &WindowRecord,
         point: CGPoint,
         expected: Option<&MacElementRecord>,
+        isolated_press: bool,
     ) -> Result<Self, ComputerError> {
+        let location = Point {
+            x: point.x,
+            y: point.y,
+        };
+        if !contains(target.bounds, location) {
+            return Err(ComputerError::InvalidCoordinate(
+                "coordinate is outside the target window".into(),
+            ));
+        }
         let application = Self::application(target.process_id)?;
         let window = window_for_application(&application, target)?;
         let mut element = std::ptr::null();
@@ -94,6 +104,13 @@ impl AxElement {
         // AXUIElementCopyElementAtPosition is scoped to a PID. A sibling
         // window can cover the requested point inside that same application.
         if !hit.belongs_to(&window)? {
+            if isolated_press && expected.is_none() {
+                // Never send AXPress to the occluder. Only resolve a unique,
+                // enabled direct button of the window that supplied the image.
+                let button = window.covered_button(location)?;
+                window.require_same(&window_for_application(&application, target)?)?;
+                return Ok(button);
+            }
             return Err(ComputerError::TargetUnavailable(
                 "AX hit test did not resolve to the requested window".into(),
             ));
@@ -115,6 +132,28 @@ impl AxElement {
         Ok(hit)
     }
 
+    fn covered_button(&self, point: Point) -> Result<Self, ComputerError> {
+        let limits = SemanticObservationLimits {
+            max_depth: 1,
+            max_elements: 64,
+        };
+        let children = ax_children(self, limits, 0, 0)?.ok_or_else(ambiguous_hit)?;
+        let button = unique_child_at(
+            children.iter(),
+            point,
+            limits.max_elements as usize,
+            |child| ax_rect_attribute(child.raw()),
+        )?;
+        if !button.belongs_to(self)?
+            || ax_attribute_string(button.raw(), "AXRole").as_deref() != Some("AXButton")
+            || ax_attribute_bool(button.raw(), "AXEnabled") != Some(true)
+            || !ax_copy_action_names(button.raw())?.contains("AXPress")
+        {
+            return Err(ambiguous_hit());
+        }
+        Ok(button)
+    }
+
     fn application(process_id: u32) -> Result<Self, ComputerError> {
         let application = unsafe { AXUIElementCreateApplication(process_id as i32) };
         if application.is_null() {
@@ -124,6 +163,33 @@ impl AxElement {
         }
         Ok(Self(application))
     }
+}
+
+fn ambiguous_hit() -> ComputerError {
+    ComputerError::TargetUnavailable(
+        "cannot confirm a unique button under the covering window".into(),
+    )
+}
+
+fn unique_child_at<T>(
+    children: impl Iterator<Item = Result<T, ComputerError>>,
+    point: Point,
+    limit: usize,
+    bounds: impl Fn(&T) -> Option<Rect>,
+) -> Result<T, ComputerError> {
+    let mut selected = None;
+    for (index, child) in children.enumerate() {
+        if index >= limit {
+            return Err(ambiguous_hit());
+        }
+        let child = child?;
+        if contains(bounds(&child).ok_or_else(ambiguous_hit)?, point)
+            && selected.replace(child).is_some()
+        {
+            return Err(ambiguous_hit());
+        }
+    }
+    selected.ok_or_else(ambiguous_hit)
 }
 
 pub(super) struct AxWindow {
@@ -423,6 +489,27 @@ mod tests {
         let different = AxElement::from_owned(unsafe { AXUIElementCreateSystemWide() }).unwrap();
         retained.require_same(&same).unwrap();
         assert_refused(retained.require_same(&different).unwrap_err());
+    }
+
+    #[test]
+    fn covered_button_requires_one_complete_unambiguous_hit() {
+        let point = Point { x: 2.0, y: 5.0 };
+        let pick = |xs: &[f64]| {
+            unique_child_at(xs.iter().copied().map(Ok), point, 2, |&x| {
+                x.is_finite().then_some(Rect {
+                    origin: Point { x, y: 0.0 },
+                    size: Size {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                })
+            })
+        };
+        assert_eq!(pick(&[20.0, 0.0]).unwrap(), 0.0);
+        assert!(pick(&[0.0, 1.0]).is_err());
+        assert!(pick(&[0.0, f64::NAN]).is_err());
+        assert!(pick(&[20.0]).is_err());
+        assert!(pick(&[0.0, 20.0, 40.0]).is_err());
     }
 
     #[test]

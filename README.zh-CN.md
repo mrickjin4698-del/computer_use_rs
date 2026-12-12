@@ -29,6 +29,7 @@
 | `alice-computer-use-sidecar-client` | 宿主侧进程和会话客户端 |
 | `alice-computer-use-broker` | 租约、策略、审批、干扰检测、审计和幂等分发 |
 | `alice-computer-browser` | 隔离的 Chromium 进程、CDP 通信、标签页及页面控件引用 |
+| `alice-computer-files` | 浏览器与桌面共用的文件目录授权、私有副本和会话限额 |
 | `alice-computer` | 长期运行的原生 Sidecar 可执行程序 |
 | `alice-computer-mcp` | 对外提供 Broker 工具的本地 stdio MCP Server |
 
@@ -43,6 +44,10 @@
 聚焦、调用、值设置、切换、选择、展开/折叠和范围值操作；没有可移植实现的滚动到可见
 位置操作仍会明确报告为能力缺口。
 
+Windows 可通过 UI Automation 操作另一个进程的非前台窗口，并通过 Windows Graphics Capture
+单独截取目标窗口。若要保留自己的鼠标和键盘，请显式选择 `background_only`。
+详见 [Windows 后台控制与验收](docs/windows-background.md)。
+
 在 macOS 上，发布版可以额外打包 Swift 原生 helper。它使用稳定的
 `com.alice.computer.native` App 身份和 designated requirement 管理 TCC，并使用
 ScreenCaptureKit 截图；Rust 仍负责 Broker、安全策略、坐标契约、帧缓存和
@@ -53,14 +58,15 @@ cargo build --release -p alice-computer -p alice-computer-mcp
 sh scripts/build-macos-native-app.sh release
 ```
 
-helper 会自动从发布版程序旁边发现。第一次截图未获授权时，它会请求“屏幕录制”，
+helper 会自动从发布版程序旁边发现。第一次截取显示器未获授权时，它会请求“屏幕录制”，
 如果 macOS 没有弹出标准对话框则打开对应的系统设置页。请授权名为
 `Alice Computer Native` 的条目。如果之前已经添加过旧的 ad-hoc
 `AliceComputerNative`，切换到稳定 requirement 后需要先移除再重新添加一次；没有
 app 包的部署会继续使用 CoreGraphics 回退路径。
 
-macOS 需要为 Sidecar 授予“屏幕录制”权限才能截图，为“辅助功能”权限才能注入
-输入，并为“输入监控”权限启用 Broker 的用户活动监控。输入活动监控不可用时，
+单窗口截图只检查已有的录屏授权，缺少权限时直接失败，避免打开系统设置。
+未使用 helper 时，录屏权限由 Sidecar 所在进程持有。macOS 还需为输入开启
+“辅助功能”权限，为 Broker 的用户活动监控开启“输入监控”权限。输入活动监控不可用时，
 Broker 会拒绝有副作用的操作，但仍允许观测。
 
 ## 构建与测试
@@ -107,6 +113,24 @@ Sidecar 检查两种客户端。macOS 可另行运行 `python3 scripts/test-maco
 已解锁、空闲的桌面、Swift、辅助功能及输入监控权限。脚本会创建两个同名窗口，仅调用
 右侧测试按钮，检查前台应用、光标和两个窗口的状态，然后退出。该测试不截图。
 
+构建发布版和 Swift helper 并授予录屏权限后，可运行以下两项验收。脚本只截取和操作
+各自创建的测试窗口。测试期间请保持桌面空闲，脚本会核对前台应用和真实光标位置。
+
+- `python3 scripts/test-macos-window.py` 检查两个同名窗口完全重叠时的图像、移动后旧图失效、下层按钮回调和操作后的窗口图像。
+- `python3 scripts/test-macos-gestures.py` 检查右键菜单回调、横纵滑块读写、两轴滚动条的双向调整，以及跨控件拒绝和不确定结果不重放。
+
+在空闲且已解锁的桌面上，运行 `sh scripts/build-macos-native-app.sh release` 和
+`python3 scripts/test-macos-files.py` 可验证后台文件投递。脚本会创建两个测试进程，
+核对副本内容、接收回调、临时文件清理、前台应用、光标位置和普通剪贴板变更计数。
+另加 `--include-open` 可测试应用级打开，测试应用可能变成前台。脚本会区分后台打开成功和
+接收方变成前台导致的结果未知，并核对打开次数。
+
+要验证真人操作与后台动作能否并行，可在已有辅助功能和输入监控权限的终端运行
+`python3 scripts/test-macos-concurrency.py --run`。点击蓝色测试区域，看到「测试中」后，
+在里面反复轻按 A 并滚动或点击，持续约 10 秒。看到结束提示后停止输入，再关闭窗口。
+脚本核对硬件事件归属、前台窗口和另一个进程的 12 次后台按钮回调。
+测试只统计事件，不记录输入内容，不截图或模拟键鼠。
+
 ## 浏览器原生控制
 
 本项目借鉴了 [Cua Driver 的浏览器操作流程](https://cua.ai/docs/cua-driver/guides/browsers)。
@@ -148,6 +172,7 @@ with Computer() as computer:
 | `browser_pointer` | `kind` 支持 `hover`、`right_click`、`double_click`、`scroll`、`drag`。滚动量使用 CSS 像素，至少一个轴非零。文档引用仅用于滚动。 |
 | `browser_dialog` | 指定目标和标签页，传入 `action=inspect` 查看 `dialog`，无弹窗时返回 null。用当前 `dialog_id` 执行 `accept` 或 `dismiss`。只有接受输入框时可传入 `prompt_text`，上限 4096 个 UTF-8 字节。 |
 | `browser_set_input_files` | 用具有 `upload` 操作的 `ref` 和 `files` 选择文件。返回文件数，页面可立即读取所选内容。 |
+| `browser_drop_files` | 将 `files` 中获准的文件副本拖入主文档内具有 `drop_files` 操作的 `ref`。返回派发的文件数，需检查网页是否接收。 |
 | `browser_download` | 用具有 `download` 操作的 `ref` 和 `destination_root` 保存文件，返回生成的文件名 `download_id` 和字节数 `bytes`。 |
 | `browser_tab`、`browser_close` | `action=new` 新建空白标签页，`action=close` 配合 `tab_id` 关闭单页。`browser_close` 结束当前绑定。 |
 
@@ -234,12 +259,16 @@ finally:
 
 ### 文件传输
 
-临时和命名隔离模式可分别启用以下两个目录，已有实例模式不开放文件传输工具。
+临时和命名隔离模式可独立授权以下三个目录，已有实例模式不开放文件传输工具。
 
-- `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT` 指向可供网页读取的文件目录。传入 1 至 32 个普通文件的绝对路径，多文件要求控件支持 `multiple`。每个浏览器会话累计最多暂存 128 个文件、64 MiB。确认接收页面和文件内容后再操作。
+- `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT` 指向可供文件选择控件读取的目录。多文件要求控件支持 `multiple`。
+- `ALICE_COMPUTER_BROWSER_DROP_ROOT` 指定允许拖入网页的文件所在目录。目标需位于主文档或其开放的 Shadow DOM，声明 `ondrop`、`ondragover` 或 `aria-dropeffect="copy"`。页面需在 `dragover` 中调用 `preventDefault()`，并允许 `copy`。驱动等待目标稳定，逐阶段复查命中节点、位置和遮挡。目标拒收、移动或被替换时中止，已开始派发的动作不自动重放。
 - `ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT` 指向允许保存的目录。`destination_root` 必须是该目录或已存在的子目录的绝对路径。仅支持主文档内同源的 `a[download]`，单个文件最多 32 MiB。若跳转后的地址与目标不一致，驱动不会交付文件。使用生成的 `download_id` 定位结果，驱动不会按网站建议的文件名覆盖已有文件。
 
-上传、下载和命名配置请使用独立的私有目录。参考 [Python 示例](sdk/python/README.md) 和 [TypeScript 示例](sdk/typescript/README.md)。
+选择或拖入文件时，每次传入 1 至 32 个普通文件的绝对路径。两种操作在每个浏览器会话内
+合计最多暂存 128 个文件、64 MiB。中断后结果未知的传输也计入额度。
+页面可立即读取文件，操作前请核对网站和文件内容。
+文件选择、拖入、下载和命名配置请使用独立的私有目录。参考 [Python 示例](sdk/python/README.md) 和 [TypeScript 示例](sdk/typescript/README.md)。
 
 ### 快照与操作
 
@@ -259,8 +288,8 @@ finally:
 输入可能已部分生效，应先检查结果再决定如何继续。
 
 拖放时从同一快照、同一 frame 中选两个不同的控件，分别传给 `ref` 和 `destination_ref`。
-驱动在按下前检查起点和终点，释放前再次核验终点。当前支持指针事件驱动的拖放，
-依赖 HTML 原生 `DataTransfer` 的场景尚未验证。
+驱动在按下前检查起点和终点，释放前再次核验终点。已在 Chromium 中验证指针事件驱动的拖放，
+以及后台标签页中由页面通过 HTML `DataTransfer` 传递中文文本的拖放。页内拖动无需授权本地文件。
 
 遇到 `BROWSER_DIALOG_OPEN` 时，先检查弹窗，明确选择确认或取消，再检查是否有下一层弹窗，
 或重新获取快照。不要自动重放中断的操作。支持 `alert`、`confirm`、`prompt` 和离页提示
@@ -363,9 +392,21 @@ Server 提供桌面观测和操作工具。需要兼容 Codex/Computer Use 动�
 {"window_id":"<window_id>","semantic":true,"include_screenshot":true}
 ```
 
-一次调用会返回该窗口的语义树和**整个主显示器**的 PNG。两者按顺序读取，期间界面可能变化。
-`window_id` 只限定语义目标，图片可能包含其他窗口。只需语义信息时省略 `include_screenshot`。
+默认返回该窗口的语义树和**整个主显示器**的 PNG。两者按顺序读取，期间界面可能变化。
+默认的 `screenshot_scope="display"` 可能包含其他窗口。只需语义信息时省略 `include_screenshot`。
 单独设置 `screenshot_metadata=true` 可获取帧尺寸和坐标信息，省去 PNG 编码和传输。
+
+在 macOS 和支持单窗口捕获的 Windows 上，若只需要目标窗口的内容，可指定 `screenshot_scope="window"`。例如
+
+```json
+{"window_id":"<window_id>","semantic":true,"screenshot_scope":"window","include_screenshot":true}
+```
+
+只要图像时，调用 `computer_screenshot` 并传入 `{"window_id":"<window_id>"}`，不要同时指定
+`screen_id`。元数据中的 `capture_scope` 为 `window`，`capture_window_id` 标明源窗口。
+窗口必须仍在当前桌面的窗口列表内，允许被其他窗口完全遮挡。无法独立截图时直接报错。
+PNG 包含窗口自身的标题栏和内容。语义边界为桌面坐标，转换到图像内的像素时，每个轴使用
+`(桌面坐标 - desktop_origin) × pixel_to_desktop_scale`。
 
 优先将语义树中的控件 ID 作为 `element_id` 传给 `computer_execute`。需要按图操作时，取出
 `structuredContent.screenshot.capture_id`，传给下一次 `computer_use`。下面的 macOS 示例
@@ -378,6 +419,11 @@ Server 提供桌面观测和操作工具。需要兼容 Codex/Computer Use 动�
 - `capture_id` 绑定最新返回的图片及其 `capture_window_id`。从截图开始计时，60 秒内
   可供一个指针动作使用一次。后续输入会使旧引用失效。目标或前台变化、帧被逐出、显示器变化、
   会话重启或用户干扰均可能导致拒绝。收到 `STALE_CAPTURE` 后重新观测。窗口内部内容仍可能自行更新。
+- 单窗口图像的 `capture_id` 强制使用 `background_only`，拒绝 `takeover_only` 和不匹配的
+  `window_id`。默认的操作后截图仍只取源窗口。省略 `capture_id` 时，单独传入 `window_id`
+  不会把坐标切换到窗口内部。Windows 严格后台指针操作要求提供单窗口截图引用。
+  在 macOS 上，若同一应用的另一个窗口挡住目标，左键单击只在目标窗口下能
+  唯一定位一个可用的直接子按钮时执行。复杂控件优先使用 `element_id`。
 - 用 `computer_screenshot` 的 `screen_id` 选择其他显示器，引用位于 `structuredContent.metadata.capture_id`。
   坐标沿用该显示器的原始帧，结果截图也来自该显示器。没有可绑定窗口时只返回图像和元数据。
   省略 `capture_id` 时，指针批次仍会重新捕获主显示器。诊断字段 `frame_id` 不可代替 `capture_id`。
@@ -389,9 +435,15 @@ Server 提供桌面观测和操作工具。需要兼容 Codex/Computer Use 动�
 
 | `execution_mode` | 行为 |
 | --- | --- |
-| `background_preferred`（默认） | macOS 优先通过 AX、PID 和虚拟光标操作。明确不支持后台路径时允许前台接管。 |
-| `background_only` | macOS 禁止驱动激活窗口、使用全局输入或接管真实光标。全局快捷键、拖拽等缺少后台路径的操作返回 `BACKGROUND_UNAVAILABLE`。Windows 目前拒绝此模式的输入。 |
+| `background_preferred`（默认） | macOS 优先通过 AX、PID 和虚拟光标操作，明确不支持时允许前台接管。Windows 沿用前台执行。 |
+| `background_only` | macOS 和 Windows 均禁止驱动激活窗口、使用全局输入或接管真实光标。全局快捷键、跨控件拖放等缺少后台路径的操作返回 `BACKGROUND_UNAVAILABLE`。 |
 | `takeover_only` | 使用原有前台路径。 |
+
+Windows 后台支持调用、切换、选择、展开与折叠、设置文本和范围值、滚动到可见位置。
+优先用新观测的控件 ID，写文本用 `set_value`。单窗口截图还支持移动虚拟光标、左键单击
+可识别控件、两点拖动滑块和单轴滚动。虚拟光标只在返回的图像上显示，不触发悬停。
+应用仍可能自行弹窗或激活窗口。打开和投递文件都需要接收应用集成
+[WindowsFileReceiver](docs/windows-background.md)。
 
 普通键盘和文本输入在 macOS 上绑定到已观测的进程，指针操作绑定到窗口。
 在允许全局输入的模式下，`⌘Tab`、`⌘Space` 等快捷键可能切换前台，后续动作会重新绑定。
@@ -400,8 +452,16 @@ Server 提供桌面观测和操作工具。需要兼容 Codex/Computer Use 动�
 若同一应用的多个窗口无法唯一匹配，或者控件已被替换，macOS 会拒绝操作。
 AX 写入超时会使旧控件引用失效，需要重新观测以确认实际结果。
 
-`computer_health` 报告输入监控、审批配置和平台后台支持。macOS 在首次使用相应能力时才请求
-辅助功能或录屏授权。stdio 没有审批恢复界面，`computer_use` 和 `computer_execute` 默认使用
+- 单次右键要求控件公开 `AXShowMenu`。成功表示已派发请求，菜单是否显示需另行确认。
+- 两点左键拖动支持同一可写的横向或纵向 `AXSlider`、`AXScrollBar`。从当前滑块位置开始，
+  滚动条还要求命中滑块本体和同一滚动条的翻页区域。驱动只写一次 `AXValue` 并回读，
+  回读不符会标记结果未知。自由绘制没有严格后台路径。传递文件请使用下方的独立接口。
+- 严格后台动作可与另一个前台应用的键鼠操作并行。仅在监控能把相关硬件事件全部归属到
+  同一个前台进程、前台和目标窗口身份及位置均稳定时放行。进程级键盘输入还要求目标进程
+  只有一个可见窗口。无法确认归属时沿用干扰拦截，派发后发现冲突应重新观察，避免重放。
+
+`computer_health` 报告输入监控、审批配置和平台后台支持。`window_capture_supported` 表示
+后端提供单窗口截图接口，录屏权限仍需单独授予。stdio 没有审批恢复界面，`computer_use` 和 `computer_execute` 默认使用
 Autonomous。启动前设置 `ALICE_COMPUTER_MCP_REQUIRE_APPROVAL=1` 会使两者都使用 Conservative，
 需要审批的操作会以 `APPROVAL_REQUIRED` 停止。两种配置均保留 Broker 的租约、目标安全和干扰检查。
 只接入可信本地 Agent，登录、支付、删除等操作仍应保留人工确认。
@@ -409,6 +469,29 @@ Autonomous。启动前设置 `ALICE_COMPUTER_MCP_REQUIRE_APPROVAL=1` 会使两�
 在 macOS 上，`DisplayPhysical` 缩放使用当前显示模式的真实像素尺寸；每个截图帧另外报告
 其实际图像 backing scale。这样 Retina 或降采样显示器在截图像素与 Quartz 桌面坐标之间转换时
 保持一致。
+
+### macOS 后台文件投递
+
+在启动 MCP 前，将 `ALICE_COMPUTER_DESKTOP_FILE_ROOT` 设为只含获准文件的私有目录。
+这项授权与浏览器的文件权限相互独立。用 `computer_observe` 选择另一个后台应用的可见窗口。
+每次传入 1 至 32 个普通文件的绝对路径。拒绝符号链接和多重硬链接。
+桌面会话累计最多保留 128 份副本、共 64 MiB，接收方读完前请保持会话打开。
+
+| `computer_execute` 操作 | 适用场景和回执 |
+| --- | --- |
+| `open_files` | 默认关闭。将 `ALICE_COMPUTER_DESKTOP_OPEN_APP` 设为可信应用的 `.app` 绝对路径，仅允许该应用的唯一运行实例打开副本。应用可能切换到前台。系统收到请求后返回 `verified=false`，需另行确认打开结果。 |
+| `drop_files` | 指定已接入 [AliceFileDrop](macos-native-helper/README.md) 的控件。宿主还需配置 `ALICE_COMPUTER_DESKTOP_DROP_SOCKET`。以整个窗口左上角为原点，含标题栏，按 macOS 点向右、向下计算 `x`、`y`。控件确认接收后才返回 `verified=true`，异步导入可能仍在进行。 |
+
+例如，向已注册的控件发送一个副本时，使用以下 `computer_execute` 参数。
+
+```json
+{"intent":{"operation":"drop_files","target_window_id":"<window_id>","files":["/approved/report.txt"],"x":180,"y":135},"strategy":"pixel_only","execution_mode":"background_only","fallback_policy":"deny"}
+```
+
+应用级打开时将 `operation` 改为 `open_files` 并去掉 `x` 和 `y`。两种操作都不会操纵真实鼠标、
+改写普通剪贴板或自动切换到前台重试。应用自身仍可能切换焦点或弹窗。`open_files` 保留常规键鼠
+干扰检查，不适用前后台并发豁免。如果不能接受焦点变化，请保持该操作关闭。若回执丢失或结果未知，
+请先检查接收方。未接入的第三方控件无法通过该接口接收定点拖放。网页请使用 `browser_drop_files`。
 
 ## 安全模型
 

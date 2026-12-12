@@ -14,7 +14,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const respond = result => console.log(JSON.stringify({ jsonrpc, id, result }));
   if (method === "initialize") {
     assert.equal(params.protocolVersion, "2024-11-05");
-    respond({ protocolVersion: scenario === "old" ? "old" : params.protocolVersion });
+    respond({ protocolVersion: scenario === "old" ? "old" : params.protocolVersion,
+      capabilities: scenario === "legacy" ? {} : { experimental: { "alice/windowCapture": {} } } });
     continue;
   }
   if (method === "notifications/initialized") {
@@ -38,6 +39,26 @@ for await (const line of createInterface({ input: process.stdin })) {
   const data = { name, args, calls: ++calls };
   if (name === "computer_use" && scenario !== "missing") data.actions = [{ index: 0, outcome: "performed" }];
   if (name === "computer_execute") data.final_outcome = "performed";
+  if (name === "computer_execute" && ["open_files", "drop_files"].includes(args.intent.operation)) {
+    const { intent } = args;
+    const { operation, files } = intent;
+    const drop = operation === "drop_files";
+    assert.deepEqual(args, { execution_mode: "background_only", strategy: "pixel_only", fallback_policy: "deny", intent });
+    assert.ok(files.length >= 1 && files.length <= 32 && files.every(isAbsolute));
+    assert.deepEqual(intent, { operation, target_window_id: "desk", files, ...(drop ? { x: 0, y: 17.5 } : {}) });
+    data.fallback_used = scenario === "desktop_fallback";
+    const backend = scenario.startsWith("desktop_win") ? "win-native" : "mac-native";
+    let detail = `backend=${backend}; route=background_${operation}`;
+    if (scenario === "desktop_bad_route") detail = "backend=private; route=background_drop_files";
+    if (scenario === "desktop_win_wrong_operation") detail = "backend=win-native; route=background_open_files";
+    if (scenario === "desktop_win_suffix") detail += " private bytes";
+    data.verification = { verified: scenario === "desktop_unverified" ? !drop : drop, detail };
+    if (scenario === "desktop_file_error") {
+      data.error = { code: "ACTION_FAILED", message: "private bytes " + files[0],
+        retryable: true, outcome_unknown: true };
+      data.final_outcome = "outcome_unknown";
+    }
+  }
   const content = [{ type: "text", text: "ok" }];
   if (name === "computer_screenshot" || args.include_screenshot) {
     if (name !== "get_browser_state") {
@@ -82,6 +103,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         coverage: { frames: 2, shadow_roots: 1, skipped_frames: 1 },
         refs: [{ ref: "p1:7", name: "Search", role: "textbox", actions: ["type"], frame_depth: 1, shadow_depth: 1 }],
       };
+      if (scenario === "drop") data.snapshot.refs.push({
+        ref: "p1:8", role: "generic", name: "Drop reports", actions: ["drop_files"], frame_depth: 0, shadow_depth: 0,
+      });
       if (args.scope_ref || args.continuation) {
         Object.assign(data.snapshot, { frame_origin: "https://frame.example", content_refs: [] });
       }
@@ -136,7 +160,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (scenario === "wrong_tab") page[0].tab_id = "other";
       if (scenario === "bad_origin") page[0].origin += "/sensitive";
     }
-  } else if (name === "browser_set_input_files" || name === "browser_download") {
+  } else if (["browser_set_input_files", "browser_drop_files", "browser_download"].includes(name)) {
+    if (scenario === "drop") {
+      assert.equal(name, "browser_drop_files");
+      assert.equal(args.ref, "p1:8");
+    }
     Object.assign(data, {
       target_id: scenario === "wrong_target" ? "other" : args.target_id,
       tab_id: scenario === "wrong_tab" ? "other" : args.tab_id,
@@ -149,7 +177,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       data.bytes = scenario === "wrong_bytes" ? -1 : 0;
     } else {
       assert.deepEqual(Object.keys(args).sort(), ["files", "ref", "tab_id", "target_id"]);
-      assert.ok(args.files.every(isAbsolute));
+      assert.ok(args.files.length >= 1 && args.files.length <= 32 && args.files.every(isAbsolute));
       data.file_count = scenario === "wrong_count" ? 0 : args.files.length;
     }
     if (scenario === "file_error") {

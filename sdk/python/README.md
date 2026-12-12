@@ -203,8 +203,9 @@ Always pass all three IDs to bind native input. `click` accepts them together
 with a desktop `capture_id`. Use coordinates from that desktop PNG. Browser
 screenshots use a different coordinate space. A binding requires a real input
 action and a unique native window for the browser process. If selection or
-window identity changes, inspect again before continuing. Background-only
-execution depends on native macOS support.
+window identity changes, inspect again before continuing. On Windows, this
+native Tab key requires foreground input. Use browser actions for background
+keyboard input.
 
 ### Reconnect explicitly
 
@@ -216,12 +217,13 @@ and selected tab from `ready["tabs"]`. Take a fresh snapshot to verify
 the page and obtain new refs. The SDK never reconnects or replays input
 automatically.
 
-### Select files and download
+### Select, drop and download files
 
-Both operations require an isolated browser. Before starting the client,
-the host enables each direction separately with `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT`
-or `ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT`. Use absolute paths inside the
-respective approved directories. The adapter enforces those boundaries.
+File transfers require an isolated browser. Before starting the client, the
+host grants directories independently with `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT`
+for file inputs, `ALICE_COMPUTER_BROWSER_DROP_ROOT` for drop zones and
+`ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT` for downloads. Use absolute paths
+inside the respective approved directories.
 
 For an input with the `upload` action, select 1–32 files. Select more than
 one only if `multiple` is true. The page can read the selected files.
@@ -231,6 +233,22 @@ page = {"target_id": target, "tab_id": tab}
 selected = computer.browser_set_input_files(**page, ref=upload_ref, files=[approved_file])
 assert selected.data["file_count"] == 1
 ```
+
+To drop files, review the site and choose one `drop_files` ref from a fresh
+top-level snapshot. The receiving page can read 1–32 file copies immediately.
+The example assumes one reviewed drop zone named `Drop reports` and an absolute
+path `approved_drop_file` under the drop root.
+
+```python
+refs = computer.get_browser_state(**page).data["snapshot"]["refs"]
+zone, = [r for r in refs if r["name"] == "Drop reports" and "drop_files" in r["actions"]]
+dropped = computer.browser_drop_files(**page, ref=zone["ref"], files=[approved_drop_file])
+assert dropped.data["file_count"] == 1
+after = computer.get_browser_state(**page)
+```
+
+`effect="dispatched"` confirms event dispatch. Check the page for acceptance
+before continuing. Avoid replaying the drop or falling back to a file input.
 
 Take a fresh snapshot and review the link before using its `download` ref.
 Only same-origin `a[download]` links in the main document qualify.
@@ -261,8 +279,9 @@ computer.browser_pointer(
 )
 ```
 
-This gesture sends trusted mouse and pointer events. Pages requiring native
-HTML drag-and-drop `DataTransfer` may ignore it. Verify the result on the page.
+This gesture sends trusted mouse and pointer events. Chromium tests include
+page-defined Unicode text passed via HTML `DataTransfer` in a background tab.
+Verify the result on the page. Use `browser_drop_files` for local files.
 
 ### Handle page dialogs
 
@@ -315,43 +334,161 @@ child IDs and false element capabilities.
 Use `computer.observe(display_metadata=True)` to read `data["display"]` and
 `data["display_topology"]` without capturing a frame. `screenshot_metadata=True`
 captures a frame and returns its metadata. Request `include_screenshot=True`
-only when needed. This captures the entire primary display, even with a
-window ID. `computer.screenshot(screen_id=...)` selects a display. Both
+only when needed. The default captures the entire primary display, even
+with a window ID. `computer.screenshot(screen_id=...)` selects a display. Both
 return decoded PNG bytes in `.png` and structured metadata in `.data`.
+
+On macOS and Windows, pass a current window ID for an isolated image, even
+if another window covers it. The SDK checks adapter support before sending
+the request. `computer.health().data["window_capture_supported"]` reports
+backend support. Individual windows and permissions can still restrict access.
+macOS requires Screen Recording permission. Windows uses Windows Graphics
+Capture (Windows 10 version 1903 or newer) with Direct3D 11 and per-monitor
+DPI awareness. Keep the window visible and unminimized. A failed window
+request never falls back to display capture.
+
+```python
+shot = computer.screenshot(window_id=window_id)
+frame = shot.data["metadata"]
+assert frame["capture_scope"] == "window" and frame["capture_window_id"] == window_id
+```
+
+To request a semantic tree and a window PNG in one call, use
+
+```python
+view = computer.observe(window_id=window_id, semantic=True,
+                        screenshot_scope="window", include_screenshot=True)
+frame = view.data["screenshot"]
+```
+
+Pass the latest image's
+`capture_id` to `click` or `act` and supply coordinates in that PNG's pixels.
+The adapter enforces `background_only` and keeps the next PNG scoped to
+the source window. Unsupported peers and stale windows fail without
+falling back to display capture.
 
 ## Act within the same context
 
 The following calls can change the desktop. Choose a trusted target and
 confirm the intended operation first. `background_preferred` is the default
-and can take over the foreground. On macOS, set
+and uses foreground input on Windows. On macOS and Windows, set
 `Computer(execution_mode="background_only")` to refuse takeover. Use
 `takeover_only` for foreground execution. `act` and `execute` also accept
 an explicit per-call mode. The SDK inherits the adapter's approval settings.
+
+`computer.health().data["background_only_supported"]` reports backend support.
+For strict Windows actions, select a visible, enabled, non-minimized window
+owned by a process other than the foreground app. For each pointer action,
+pass the latest window PNG's `capture_id` and use that image's pixel
+coordinates. A window ID alone or a display capture cannot bind the action.
+UI Automation element actions and file delivery do not need a `capture_id`.
+
+A click requires a supported control pattern. Scrolling requires a scrollable
+control. A drag can adjust a supported slider. For editable controls, use
+`set_value` with an element ID. Moving the virtual pointer leaves the system
+cursor in place. Subsequent window PNGs show the virtual pointer only in
+the same session while the window, owning process, position and size match.
+
+Unsupported actions, including raw keystrokes, fail without foreground input.
+An app may still change focus itself. Inspect the result before continuing.
 
 ```python
 # Inside the context, given a reviewed element from view.data["semantic"]["elements"]
 computer.validate(element_id=element["id"])
 result = computer.execute(
     {"operation": "invoke", "element_id": element["id"]},
-    strategy="semantic_only",
+    strategy="semantic_only", execution_mode="background_only",
 )
 print(result.data["verification"]["verified"])
 ```
 
-For a visual action use `computer.click(x, y, capture_id=frame.capture_id)`
+For a visual action use `computer.click(x, y, capture_id=frame["capture_id"])`
 with pixel coordinates from the latest PNG. Each capture ID binds one pointer
 action, expires after 60 seconds and may be absent when no target exists.
 Observe again after a stale reference. Keep all opaque IDs unchanged and
 within the originating session. For batches use `computer.act(actions)`
-with up to 64 action dictionaries from `computer.tools()` schemas. A batch
-without a capture ID can target a new frame. Verify progress and the new
-observation before continuing.
+with up to 64 action dictionaries from `computer.tools()` schemas. For strict
+Windows pointer actions, capture a window image before each action. Verify
+progress and the new observation before continuing.
 
 `ToolError` exposes `.code`, `.message`, `.data`, `.actions`, `.action_index`,
 `.outcome_unknown` and `.retryable`. Some actions may have completed even
 when a screenshot failed. A timeout or broken reply closes the session and
 raises `TransportError`. If `.outcome_unknown` is true, inspect the desktop
 before deciding what to do next. The SDK never retries a request.
+
+## Send file copies to a running Windows app
+
+Both methods require the target process to register and poll
+[`WindowsFileReceiver`](../../alice-computer-use-runtime/examples/windows_background_fixture.rs)
+on the window's UI thread with the trusted sidecar executable path. Select a
+window of an inactive app. Before starting the driver, set these grants.
+
+- `ALICE_COMPUTER_DESKTOP_FILE_ROOT` selects the approved directory. Supply
+  1–32 absolute file paths under it.
+- `ALICE_COMPUTER_DESKTOP_DROP_PIPE` must match the local receiver name for
+  both actions. Use 1–128 ASCII letters, digits, underscores or hyphens,
+  without a pipe path prefix.
+- `ALICE_COMPUTER_DESKTOP_OPEN_APP` enables opening files for the specified
+  absolute path to the target `.exe`. The receiver must also enable opening.
+
+Choose one action. For a drop, aim at the registered control in physical
+pixels from the top-left of the entire window, including its frame and title
+bar. Window PNG coordinates work directly.
+
+```python
+files = [r"C:\approved\report.txt"]
+dropped = computer.drop_files(window_id=window_id, files=files, x=120, y=85)
+# To open a document instead, use computer.open_files(window_id=window_id, files=files).
+```
+
+The SDK only sends background requests and never retries. The receiver gets
+temporary copies without moving the mouse or using the system clipboard.
+Keep the session open until the receiver finishes reading. A verified drop
+confirms acceptance by the control. Opening only confirms dispatch, so
+`verification.verified` stays false. Check the receiver if the outcome is
+unknown.
+
+## Send file copies to a running macOS app
+
+The host must set `ALICE_COMPUTER_DESKTOP_FILE_ROOT` before starting the driver.
+Use 1–32 absolute file paths under that directory. Select a window from
+`computer.observe()` whose app is running in the background. Both methods deny
+foreground fallback, regardless of the session default. The receiver gets
+temporary copies. Keep the session open until the app finishes reading them.
+
+For example, with `/approved` as the authorized root, ask the window's owner to
+open a document. This requires the [macOS helper](../../macos-native-helper/README.md)
+and a single running instance of a bundled app that supports the file type.
+Set `ALICE_COMPUTER_DESKTOP_OPEN_APP` to the absolute path of its `.app`
+bundle before starting the driver. Leave it unset to disable opening.
+
+```python
+opened = computer.open_files(window_id=window_id, files=["/approved/report.txt"])
+print(opened.data["verification"]["detail"])
+```
+
+The helper uses `NSWorkspace.OpenConfiguration` with activation disabled.
+The app chooses where to open the document and may change focus itself.
+`verification.verified` is `False` because success confirms dispatch only.
+
+For a specific control, the app must [register an AppKit view](../../macos-native-helper/README.md#register-a-drop-view)
+with `AliceFileDrop`. Set `ALICE_COMPUTER_DESKTOP_DROP_SOCKET` to that receiver's
+socket. Use macOS points from the top-left of the entire window, including the
+title bar. For a window PNG, divide each pixel coordinate by its corresponding
+`pixel_to_desktop_scale` component.
+
+```python
+dropped = computer.drop_files(
+    window_id=window_id, files=["/approved/report.txt"], x=120, y=85.5,
+)
+assert dropped.data["verification"]["verified"]
+```
+
+`True` confirms that the view accepted the copy. Import may still be in progress.
+The receiver uses a private named drag pasteboard, leaving the general clipboard
+and mouse untouched. The SDK omits file paths from receipts and never retries.
+If `outcome_unknown` is true, check the receiver before acting again.
 
 ## Test without desktop input
 

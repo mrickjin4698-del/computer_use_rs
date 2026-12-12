@@ -19,6 +19,8 @@ pub(super) fn definitions() -> Vec<Value> {
     let element = json!({"type":"string","minLength":1,"maxLength":128,
         "description":"One ref from the latest snapshot of this exact tab. Refresh after each attempted input."});
     let page = ["target_id", "tab_id", "ref"];
+    let files = json!({"target_id":id,"tab_id":id,"ref":element,
+        "files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}}});
     let wait = json!({"type":"integer","minimum":0,"maximum":10000,"default":1000,
         "description":"Wait for the same control to be stable and actionable before input. Zero requests immediate checks. Never retries dispatched input."});
     vec![
@@ -67,8 +69,9 @@ pub(super) fn definitions() -> Vec<Value> {
                 "delta_x":{"type":"integer","minimum":-10000,"maximum":10000},
                 "delta_y":{"type":"integer","minimum":-10000,"maximum":10000}})),
         tool("browser_set_input_files","Select regular files at an upload ref in an isolated browser. Supply absolute paths inside the host-authorized upload root. The page can read and submit the files immediately. Check the destination and user intent first.",
-            &["target_id","tab_id","ref","files"],json!({"target_id":id,"tab_id":id,"ref":element,
-                "files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}}})),
+            &["target_id","tab_id","ref","files"], files.clone()),
+        tool("browser_drop_files","Drop copies of host-approved files on a main-document drop_files ref in an isolated browser. Requires a separate drop directory grant. Verify the destination before dispatch and check the page afterward.",
+            &["target_id","tab_id","ref","files"], files),
         tool("browser_download","Click one main-document same-origin download ref in an isolated browser. Specify an existing absolute directory permitted by the host. Returns download_id (generated filename) and bytes. Treat downloaded content as untrusted.",
             &["target_id","tab_id","ref","destination_root"],json!({"target_id":id,"tab_id":id,"ref":element,
                 "destination_root":{"type":"string","minLength":1,"maxLength":4096}})),
@@ -131,7 +134,7 @@ mod tests {
     fn discovery_and_rejection_do_not_require_a_browser_or_desktop() {
         let mut server = McpServer::new("missing-sidecar".into());
         server.browser = BrowserBroker::new(ComputerApprovalProfile::Autonomous);
-        assert_eq!(definitions().len(), 15);
+        assert_eq!(definitions().len(), 16);
         for (name, arguments, expected) in [
             ("browser_prepare", json!({}), "INVALID_ARGUMENTS"),
             (
@@ -191,6 +194,11 @@ mod tests {
             ),
             (
                 "browser_set_input_files",
+                json!({"target_id":"a","tab_id":"b","ref":"r","files":["sensitive"]}),
+                "INVALID_ARGUMENTS",
+            ),
+            (
+                "browser_drop_files",
                 json!({"target_id":"a","tab_id":"b","ref":"r","files":["sensitive"]}),
                 "INVALID_ARGUMENTS",
             ),

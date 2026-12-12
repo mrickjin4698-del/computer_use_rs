@@ -17,7 +17,8 @@ use alice_computer_use_sidecar_protocol::{
     FrameEncodeParams, FrameEncodeRequest, FrameEncodeResult, FrameIdParams, HelloResult, RpcError,
     RpcRequest, RpcResponse, ScreenshotParams, SemanticActionParams, SemanticObserveParams,
     SemanticValidateParams, SessionCleanupResult, SessionParams, SessionResult, ShutdownResult,
-    BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
+    WindowFrameCaptureParams, WindowFrameCaptureResult, BACKEND_NAME, CAPABILITY_CONTRACT_VERSION,
+    PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -384,6 +385,29 @@ impl ComputerSidecarClient {
             .map_err(|error| SidecarError::InvalidResponse(error.to_string()))?,
             false,
         )
+    }
+
+    pub fn capture_window_frame(
+        &self,
+        session_id: &ComputerSessionId,
+        window_id: &WindowId,
+    ) -> Result<CaptureFrameMetadata, SidecarError> {
+        self.ensure_session(session_id)?;
+        let result: WindowFrameCaptureResult = self.call_typed(
+            "frame.capture_window",
+            serde_json::to_value(WindowFrameCaptureParams {
+                session_id: session_id.clone(),
+                window_id: window_id.clone(),
+            })
+            .map_err(|error| SidecarError::InvalidResponse(error.to_string()))?,
+            false,
+        )?;
+        if &result.window_id != window_id {
+            return Err(SidecarError::InvalidResponse(
+                "Window capture target changed".into(),
+            ));
+        }
+        Ok(result.metadata)
     }
 
     pub fn capture_frame(
@@ -1326,6 +1350,15 @@ impl ComputerHostSession {
             .map_err(Into::into)
     }
 
+    pub fn capture_window_frame(
+        &self,
+        window_id: &WindowId,
+    ) -> Result<CaptureFrameMetadata, ComputerHostError> {
+        self.client
+            .capture_window_frame(&self.id, window_id)
+            .map_err(Into::into)
+    }
+
     pub fn capture_frame(
         &self,
         display_id: Option<alice_computer_use_core::ScreenId>,
@@ -1435,6 +1468,13 @@ impl ComputerSidecarSession {
 
     pub fn display_topology(&self) -> Result<DisplayTopology, SidecarError> {
         self.client.display_topology(&self.id)
+    }
+
+    pub fn capture_window_frame(
+        &self,
+        window_id: &WindowId,
+    ) -> Result<CaptureFrameMetadata, SidecarError> {
+        self.client.capture_window_frame(&self.id, window_id)
     }
 
     pub fn capture_frame(
