@@ -52,7 +52,11 @@ class PreparedBrowser(BrowserTabs, _BrowserLifecycleResult):
     headless: Optional[bool]
 
 
-class BrowserWindow(TypedDict):
+class _WindowMetadata(TypedDict, total=False):
+    class_name: str
+
+
+class BrowserWindow(_WindowMetadata):
     id: str
     title: str
     process_id: Optional[int]

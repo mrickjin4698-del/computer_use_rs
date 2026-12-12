@@ -215,6 +215,7 @@ export interface DisplayTopology extends Fields {
 }
 export interface WindowInfo extends Fields {
   id: string; title: string; active: boolean; bounds: Coordinate;
+  class_name?: string;
   process_id: number | null; screen_id: string | null;
 }
 export interface ElementInfo extends Fields {

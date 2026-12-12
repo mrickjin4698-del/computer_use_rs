@@ -1134,11 +1134,12 @@ fn action_value_is_transient_dismissal_or_wait(value: &Value) -> bool {
 }
 
 fn action_commits_foreground_transition(action: &ComputerAction) -> bool {
-    let ComputerAction::Hotkey { keys, .. } = action else {
-        return false;
-    };
-    keys.iter()
-        .any(|key| matches!(key.as_str(), "enter" | "return" | "escape"))
+    let commits = |key: &String| matches!(key.as_str(), "enter" | "return" | "escape" | "esc");
+    match action {
+        ComputerAction::KeyPress { key, .. } => commits(key),
+        ComputerAction::Hotkey { keys, .. } => keys.iter().any(commits),
+        _ => false,
+    }
 }
 
 fn action_requires_execution(action: &Value) -> bool {
@@ -1998,6 +1999,25 @@ mod tests {
             ComputerUseStep::Actions(actions)
                 if matches!(actions.as_slice(), [ComputerAction::Hotkey { keys, target: None }] if keys == &["ctrl", "l"])
         ));
+    }
+
+    #[test]
+    fn parsed_single_keys_commit_or_dismiss_a_pending_overlay() {
+        for (key, expected) in [
+            ("Enter", true),
+            ("Return", true),
+            ("Escape", true),
+            ("Esc", true),
+            ("A", false),
+        ] {
+            let step =
+                parse_computer_use_action(&json!({"type":"keypress","keys":[key]}), None, None)
+                    .unwrap();
+            let ComputerUseStep::Actions(actions) = step else {
+                panic!("expected a keyboard action");
+            };
+            assert_eq!(action_commits_foreground_transition(&actions[0]), expected);
+        }
     }
 
     #[test]
