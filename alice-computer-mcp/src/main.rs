@@ -4,6 +4,13 @@
 //! policy-shaped computer tools over MCP stdio. Native runtime, WinNative,
 //! UIA, and Windows implementation details stay behind the sidecar boundary.
 
+mod batch;
+mod browser;
+mod browser_desktop;
+mod capture;
+mod observe;
+mod stdio;
+
 use alice_computer_use_broker::{
     BrokerError, BrokerExecutionBatchContext, BrokerExecutionRequest, BrokerSessionRef,
     ComputerApprovalProfile, ComputerExecutionBroker, ComputerRequestOwner,
@@ -12,19 +19,18 @@ use alice_computer_use_core::{
     CaptureFrameMetadata, ComputerAction, ComputerExecutionIntent, ComputerExecutionMode,
     ComputerExecutionOutcome, ComputerExecutionRequest, ComputerExecutionStrategy,
     ComputerFallbackPolicy, ComputerPointerAction, Coordinate, CoordinateSpace, ElementId,
-    FrameEncoding, MouseButton, Point, SemanticAction, SemanticObservationLimits, Size, WindowId,
+    MouseButton, Point, SemanticAction, SemanticObservationLimits, Size, WindowId,
 };
 #[cfg(windows)]
 use alice_computer_use_runtime::WinNativeBackend;
 use alice_computer_use_sidecar_client::{
     ComputerHostService, ComputerHostServiceConfig, ComputerHostServiceState,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use capture::{CaptureBinding, EncodedFrame};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    env,
-    io::{self, BufRead, Write},
+    env, io,
     path::PathBuf,
     process,
     sync::{
@@ -34,14 +40,12 @@ use std::{
     time::Duration,
 };
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "alice-computer-mcp";
-const SERVER_VERSION: &str = "0.1.0";
-
-type AdapterResult<T> = Result<T, String>;
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
+    jsonrpc: String,
     #[serde(default)]
     id: Option<Value>,
     method: String,
@@ -51,17 +55,12 @@ struct JsonRpcRequest {
 
 struct McpServer {
     broker: ComputerExecutionBroker,
+    browser: alice_computer_use_broker::browser::BrowserBroker,
     owner: ComputerRequestOwner,
     session: Mutex<Option<BrokerSessionRef>>,
     next_request: AtomicU64,
-    last_frame: Mutex<Option<CaptureFrameMetadata>>,
-}
-
-struct EncodedFrame {
-    frame: CaptureFrameMetadata,
-    screenshot: alice_computer_use_core::Screenshot,
-    cache_hit: bool,
-    encode_micros: u128,
+    last_capture: Mutex<Option<CaptureBinding>>,
+    profile: ComputerApprovalProfile,
 }
 
 #[derive(Debug)]
@@ -87,12 +86,15 @@ impl McpServer {
             "mcp-session",
             None,
         );
+        let profile = mcp_execution_profile();
         Self {
             broker,
+            browser: alice_computer_use_broker::browser::BrowserBroker::new(profile),
             owner,
             session: Mutex::new(None),
             next_request: AtomicU64::new(1),
-            last_frame: Mutex::new(None),
+            last_capture: Mutex::new(None),
+            profile,
         }
     }
 
@@ -127,9 +129,18 @@ impl McpServer {
     }
 
     fn handle(&self, request: JsonRpcRequest) -> Option<Value> {
+        if request.jsonrpc != "2.0"
+            || request
+                .id
+                .as_ref()
+                .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        {
+            return Some(stdio::invalid_request());
+        }
+        // Notifications, including id-less tools/call, must never execute input.
         let id = request.id?;
         let result = match request.method.as_str() {
-            "initialize" => Ok(initialize_result()),
+            "initialize" => Ok(initialize_result(request.params.as_ref())),
             "notifications/initialized" => Ok(json!({})),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -139,24 +150,43 @@ impl McpServer {
                 format!("method not found: {}", request.method),
             )),
         };
-        Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-        })
+        // Move (potentially multi-megabyte) image content into the envelope.
+        let mut response = json!({ "jsonrpc": "2.0", "id": id });
+        match result {
+            Ok(result) => response["result"] = result,
+            Err(error) => response["error"] = error,
+        }
+        Some(response)
     }
 
-    fn handle_tool_call(&self, params: Value) -> Result<Value, Value> {
-        let object = params.as_object().ok_or_else(|| {
-            tool_error("INVALID_ARGUMENTS", "tools/call params must be an object")
-        })?;
+    fn handle_tool_call(&self, mut params: Value) -> Result<Value, Value> {
+        let object = params
+            .as_object_mut()
+            .ok_or_else(|| json_rpc_error(-32602, "tools/call params must be an object"))?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "arguments" | "_meta"))
+        {
+            return Err(json_rpc_error(
+                -32602,
+                "place all tool arguments inside params.arguments",
+            ));
+        }
+        let arguments = object.remove("arguments").unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err(json_rpc_error(-32602, "tool arguments must be an object"));
+        }
         let name = object
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| tool_error("INVALID_ARGUMENTS", "tools/call requires a tool name"))?;
-        let arguments = object
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+            .ok_or_else(|| json_rpc_error(-32602, "tools/call requires a tool name"))?;
+        let definition = tool_definitions()
+            .iter()
+            .find(|t| t["name"] == name)
+            .ok_or_else(|| json_rpc_error(-32602, "unknown computer tool"))?;
+        if let Err(error) = check_argument_keys(&definition["inputSchema"], &arguments) {
+            return Ok(error);
+        }
         match name {
             "computer_health" => Ok(self.health()),
             "computer_observe" => Ok(self.observe(arguments)),
@@ -164,10 +194,8 @@ impl McpServer {
             "computer_use" => Ok(self.computer_use(arguments)),
             "computer_screenshot" => Ok(self.screenshot(arguments)),
             "computer_validate" => Ok(self.validate(arguments)),
-            _ => Err(tool_error(
-                "UNKNOWN_TOOL",
-                format!("unknown computer tool: {name}"),
-            )),
+            "browser_desktop" => Ok(self.browser_desktop(arguments)),
+            _ => Ok(self.browser_tool(name, arguments)),
         }
     }
 
@@ -179,6 +207,9 @@ impl McpServer {
                     "initialized": health.initialized,
                     "session_count": health.session_count,
                     "sidecar_pid": health.pid,
+                    "input_monitor_available": self.broker.input_activity_monitor_available(),
+                    "background_only_supported": cfg!(target_os = "macos"),
+                    "approval_profile": self.profile,
                     "session_open": self
                         .session
                         .lock()
@@ -191,152 +222,6 @@ impl McpServer {
             ),
             Err(error) => tool_broker_error(&error),
         }
-    }
-
-    fn observe(&self, arguments: Value) -> Value {
-        let args = match ObjectArgs::new(arguments) {
-            Ok(args) => args,
-            Err(error) => return error,
-        };
-        let window_id = match args.optional_string("window_id") {
-            Ok(value) => value.map(WindowId::new),
-            Err(error) => return error,
-        };
-        let semantic = match args.boolean("semantic", false) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let screenshot_metadata = match args.boolean("screenshot_metadata", false) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let capabilities = match args.boolean("capabilities", false) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let limits = match args.limits() {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        if semantic && window_id.is_none() {
-            return tool_error(
-                "INVALID_ARGUMENTS",
-                "semantic=true requires a scoped window_id",
-            );
-        }
-        let session = match self.session() {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-
-        let observation = if screenshot_metadata {
-            match self.broker.observe(&session) {
-                Ok(observation) => observation,
-                Err(error) => return tool_broker_error(&error),
-            }
-        } else {
-            let windows = match self.broker.window_list(&session) {
-                Ok(windows) => windows,
-                Err(error) => return tool_broker_error(&error),
-            };
-            let active_window = windows
-                .iter()
-                .find(|window| window.active)
-                .map(|window| window.id.clone());
-            alice_computer_use_core::ComputerObservation {
-                session_id: session.computer_session_id.clone(),
-                screens: Vec::new(),
-                windows,
-                active_window,
-                screenshot: None,
-                frame: None,
-                display_topology: None,
-            }
-        };
-        let target_window = window_id.as_ref().and_then(|id| {
-            observation
-                .windows
-                .iter()
-                .find(|window| window.id == *id)
-                .cloned()
-        });
-        if window_id.is_some() && target_window.is_none() {
-            return tool_error("INVALID_WINDOW", "window_id is not current in this session");
-        }
-
-        let capability_profile = if capabilities {
-            let Some(window_id) = window_id.as_ref() else {
-                return tool_error(
-                    "INVALID_ARGUMENTS",
-                    "capabilities=true requires a scoped window_id",
-                );
-            };
-            match self.broker.capability_probe(&session, window_id) {
-                Ok(profile) => Some(profile),
-                Err(error) => return tool_broker_error(&error),
-            }
-        } else {
-            None
-        };
-
-        let semantic_observation = if let Some(window_id) = window_id.as_ref().filter(|_| semantic)
-        {
-            match self.broker.semantic_observe(&session, window_id, limits) {
-                Ok(observation) => Some(observation),
-                Err(error) => return tool_broker_error(&error),
-            }
-        } else {
-            None
-        };
-        let generation = semantic_observation
-            .as_ref()
-            .map(|value| value.metadata.generation);
-        let truncated = semantic_observation
-            .as_ref()
-            .map(|value| value.metadata.truncated)
-            .unwrap_or(false);
-        let screenshot = observation.frame.as_ref().map(|value| {
-            json!({
-                "width": value.width,
-                "height": value.height,
-                "format": "bgra8",
-                "coordinate_space": value.coordinate_space,
-                "frame_id": value.frame_id,
-                "display_id": value.display_id,
-                "desktop_origin": value.desktop_origin,
-                "topology_generation": value.topology_generation,
-                "pixel_format": value.pixel_format,
-                "stride": value.stride,
-                "dpi": value.dpi,
-                "scale": value.scale,
-                "pixel_to_desktop_scale": value.pixel_to_desktop_scale,
-                "captured_at": value.captured_at,
-                "stale_topology": value.stale_topology,
-            })
-        });
-        if let Some(frame) = observation.frame.as_ref() {
-            self.remember_frame(frame);
-        }
-        let structured = json!({
-            "session_id": session.computer_session_id,
-            "windows": observation.windows,
-            "target_window": target_window,
-            "display": observation.screens,
-            "display_topology": observation.display_topology,
-            "semantic": semantic_observation,
-            "capability_profile": capability_profile,
-            "generation": generation,
-            "truncated": truncated,
-            "screenshot": screenshot,
-            "capabilities": {
-                "window_enumeration": true,
-                "display_metadata": screenshot_metadata,
-                "screenshot": screenshot_metadata,
-                "semantic_observation": semantic,
-                "execution_policy": true,
-            },
-        });
-        tool_success(structured, "computer observation ready")
     }
 
     fn execute(&self, arguments: Value) -> Value {
@@ -505,6 +390,18 @@ impl McpServer {
             fallback_policy,
             execution_mode,
         };
+        if let Err(error) = check_execution_mode(&request) {
+            return error;
+        }
+        if matches!(request.intent, ComputerExecutionIntent::Semantic(_))
+            && args.value["intent"].get("target_window_id").is_some()
+        {
+            return tool_error(
+                "INVALID_ARGUMENTS",
+                "Semantic actions use element_id. Check its window with computer_validate first.",
+            );
+        }
+        let _ = self.take_capture(None);
         let session = match self.session() {
             Ok(session) => session,
             Err(error) => return error,
@@ -522,16 +419,19 @@ impl McpServer {
         // and security gates remain enforced in either mode.
         let result = self.broker.execute_with_profile(
             BrokerExecutionRequest {
-                request_id,
+                request_id: request_id.clone(),
                 session,
                 lease: lease.clone(),
                 execution: request,
             },
-            mcp_execution_profile(),
+            self.profile,
         );
+        if matches!(result, Err(BrokerError::ApprovalRequired { .. })) {
+            self.broker.discard_approval_context(&request_id);
+        }
         let _ = self.broker.release_desktop_lease(&lease);
         match result {
-            Ok(result) => execution_tool_result(result),
+            Ok(result) => execution_tool_result(result, execution_mode),
             Err(error) => tool_broker_error(&error),
         }
     }
@@ -549,429 +449,14 @@ impl McpServer {
             Ok(session) => session,
             Err(error) => return error,
         };
-        match self.broker.capture_frame(&session, screen_id) {
-            Ok(frame) => {
-                match self
-                    .broker
-                    .encode_frame(&session, &frame.frame_id, FrameEncoding::Png)
-                {
-                    Ok(encoded) => {
-                        let screenshot = encoded.screenshot;
-                        self.remember_frame(&frame);
-                        let metadata = json!({
-                            "width": screenshot.metadata.width,
-                            "height": screenshot.metadata.height,
-                            "format": screenshot.metadata.mime_type,
-                            "coordinate_space": screenshot.metadata.coordinate_space,
-                            "frame_id": screenshot.metadata.frame_id,
-                            "display_id": screenshot.metadata.display_id,
-                            "desktop_origin": screenshot.metadata.desktop_origin,
-                            "dpi": screenshot.metadata.dpi,
-                            "scale": screenshot.metadata.scale,
-                            "captured_at": screenshot.metadata.captured_at,
-                            "bytes": screenshot.bytes.len(),
-                            "encode_cache_hit": encoded.cache_hit,
-                            "encode_micros": encoded.encode_micros,
-                            "topology_generation": frame.topology_generation,
-                            "pixel_format": frame.pixel_format,
-                            "stride": frame.stride,
-                            "stale_topology": frame.stale_topology,
-                        });
-                        let content = json!([
-                            { "type": "text", "text": metadata.to_string() },
-                            {
-                                "type": "image",
-                                "data": BASE64.encode(&screenshot.bytes),
-                                "mimeType": screenshot.metadata.mime_type,
-                            }
-                        ]);
-                        json!({
-                            "content": content,
-                            "structuredContent": { "metadata": metadata },
-                            "isError": false,
-                        })
-                    }
-                    Err(error) => tool_broker_error(&error),
-                }
-            }
-            Err(error) => tool_broker_error(&error),
+        match self.capture_encoded_frame(&session, screen_id, None) {
+            Ok(output) => tool_success_with_image(
+                json!({ "metadata": output.metadata }),
+                output.metadata.to_string(),
+                Some(&output),
+            ),
+            Err(error) => error,
         }
-    }
-
-    /// Execute an OpenAI computer-use-shaped action batch. The broker still
-    /// owns foreground, capability, lease, security, and input-monitor gates;
-    /// the request-scoped autonomous profile only removes an MCP approval UI
-    /// dependency that this stdio adapter cannot service interactively.
-    fn computer_use(&self, arguments: Value) -> Value {
-        let args = match ObjectArgs::new(arguments) {
-            Ok(args) => args,
-            Err(error) => return error,
-        };
-        let actions = match args.array("actions") {
-            Ok(actions) => actions,
-            Err(error) => return error,
-        };
-        if actions.is_empty() {
-            return tool_error(
-                "INVALID_ARGUMENTS",
-                "actions must contain at least one action",
-            );
-        }
-        if actions.len() > 64 {
-            return tool_error(
-                "INVALID_ARGUMENTS",
-                "actions is limited to 64 items per call",
-            );
-        }
-
-        let target_window = match args.optional_string("window_id") {
-            Ok(value) => value.map(WindowId::new),
-            Err(error) => return error,
-        };
-
-        let include_screenshot = match args.value.get("include_screenshot") {
-            None => None,
-            Some(value) => match value.as_bool() {
-                Some(value) => Some(value),
-                None => {
-                    return tool_error("INVALID_ARGUMENTS", "include_screenshot must be boolean")
-                }
-            },
-        };
-        let include_action_details = match args.boolean("include_action_details", false) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let execution_mode = match args.execution_mode() {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let needs_execution = actions.iter().any(action_requires_execution);
-        let needs_coordinate_frame = actions.iter().any(action_requires_frame);
-        let wants_screenshot = include_screenshot.unwrap_or(needs_coordinate_frame)
-            || actions
-                .iter()
-                .any(|action| action.get("type").and_then(Value::as_str) == Some("screenshot"));
-        if !needs_execution {
-            let mut results = Vec::with_capacity(actions.len());
-            for (index, action_value) in actions.iter().enumerate() {
-                let step = match parse_computer_use_action(action_value, None, None) {
-                    Ok(step) => step,
-                    Err(error) => {
-                        return tool_error(
-                            "INVALID_ACTION",
-                            format!("actions[{index}]: {}", tool_error_message(error)),
-                        )
-                    }
-                };
-                match step {
-                    ComputerUseStep::Wait(duration) => {
-                        std::thread::sleep(duration);
-                        results.push(json!({
-                            "index": index,
-                            "type": "wait",
-                            "status": "performed",
-                            "duration_ms": duration.as_millis(),
-                        }));
-                    }
-                    ComputerUseStep::Screenshot => {
-                        results.push(json!({
-                            "index": index,
-                            "type": "screenshot",
-                            "status": "deferred_to_batch_output",
-                        }));
-                    }
-                    ComputerUseStep::Actions(_) => {
-                        return tool_error(
-                            "INVALID_ACTION",
-                            format!("actions[{index}] unexpectedly requires execution"),
-                        )
-                    }
-                }
-            }
-            let output = if wants_screenshot {
-                match self.capture_encoded_frame(None) {
-                    Ok(output) => Some(output),
-                    Err(error) => return error,
-                }
-            } else {
-                None
-            };
-            return self.computer_use_output(results, None, None, output);
-        }
-        let session = match self.session() {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let lease = match self.broker.acquire_desktop_lease(&session) {
-            Ok(lease) => lease,
-            Err(error) => return tool_broker_error(&error),
-        };
-        let requested_target = target_window.clone();
-        let probe_capability = needs_execution
-            && !actions
-                .iter()
-                .all(action_value_is_transient_dismissal_or_wait);
-        let mut batch_context = match self.broker.prepare_execution_batch(
-            &session,
-            &lease,
-            requested_target.clone(),
-            probe_capability,
-            background_execution_enabled(execution_mode),
-        ) {
-            Ok(context) => context,
-            Err(error) => {
-                let _ = self.broker.release_desktop_lease(&lease);
-                return match error.code() {
-                    "TARGET_FOREGROUND_CHANGED" => {
-                        tool_error("FOREGROUND_REQUIRED", error.to_string())
-                    }
-                    "INVALID_REQUEST" => tool_error("INVALID_WINDOW", error.to_string()),
-                    _ => tool_broker_error(&error),
-                };
-            }
-        };
-        let mut target_id = batch_context.target_window_id();
-        // Keyboard/text-only batches do not need a screenshot just to dispatch
-        // input. Pointer actions are still bound to one current frame; their
-        // final PNG is kept by default for the next visual turn, while pure
-        // keyboard/text batches stay compact unless explicitly requested.
-        let mut frame = if needs_coordinate_frame {
-            match self.capture_current_frame() {
-                Ok(frame) => Some(frame),
-                Err(error) => {
-                    let _ = self.broker.release_desktop_lease(&lease);
-                    return error;
-                }
-            }
-        } else {
-            None
-        };
-        // Some macOS focus surfaces (notably Spotlight and the app switcher)
-        // are transient system overlays and do not appear as AX windows. Keep
-        // following keyboard/text actions on the global event path until a
-        // later foreground observation proves that a new application window
-        // has appeared.
-        let mut global_input_pending = false;
-        let mut foreground_transition_committed = false;
-        let mut results = Vec::with_capacity(actions.len());
-
-        for (index, action_value) in actions.iter().enumerate() {
-            let step =
-                match parse_computer_use_action(action_value, frame.as_ref(), target_id.clone()) {
-                    Ok(step) => step,
-                    Err(error) => {
-                        let _ = self.broker.release_desktop_lease(&lease);
-                        return tool_error(
-                            "INVALID_ACTION",
-                            format!("actions[{index}]: {}", tool_error_message(error)),
-                        );
-                    }
-                };
-            match step {
-                ComputerUseStep::Wait(duration) => {
-                    std::thread::sleep(duration);
-                    if global_input_pending {
-                        let previous_target = target_id.clone();
-                        match self.rebind_batch_context(
-                            &session,
-                            &lease,
-                            requested_target.clone(),
-                            needs_execution,
-                            previous_target.as_ref(),
-                            execution_mode,
-                        ) {
-                            Ok(context) => {
-                                batch_context = context;
-                                target_id = batch_context.target_window_id();
-                                if foreground_transition_committed {
-                                    global_input_pending = target_id == previous_target;
-                                }
-                                if needs_coordinate_frame && !global_input_pending {
-                                    match self.capture_current_frame() {
-                                        Ok(new_frame) => frame = Some(new_frame),
-                                        Err(error) => {
-                                            let _ = self.broker.release_desktop_lease(&lease);
-                                            return error;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let _ = self.broker.release_desktop_lease(&lease);
-                                return error;
-                            }
-                        }
-                    }
-                    results.push(json!({
-                        "index": index,
-                        "type": "wait",
-                        "status": "performed",
-                        "duration_ms": duration.as_millis(),
-                    }));
-                }
-                ComputerUseStep::Screenshot => {
-                    if needs_coordinate_frame {
-                        match self.capture_current_frame() {
-                            Ok(new_frame) => frame = Some(new_frame),
-                            Err(error) => {
-                                let _ = self.broker.release_desktop_lease(&lease);
-                                return error;
-                            }
-                        }
-                    }
-                    results.push(json!({
-                        "index": index,
-                        "type": "screenshot",
-                        "status": "deferred_to_batch_output",
-                    }));
-                }
-                ComputerUseStep::Actions(step_actions) => {
-                    for action in step_actions {
-                        let request_id = format!(
-                            "mcp-computer-use-{}",
-                            self.next_request.fetch_add(1, Ordering::Relaxed)
-                        );
-                        let global_scope = global_input_pending
-                            || action_changes_foreground(&action)
-                            || (requested_target.is_none()
-                                && action_is_transient_dismissal(&action));
-                        let dispatch_action = if global_scope {
-                            clear_window_target(action.clone())
-                        } else {
-                            action.clone()
-                        };
-                        let request = batch_execution_request(
-                            dispatch_action,
-                            if global_scope {
-                                None
-                            } else {
-                                target_id.clone()
-                            },
-                            if global_scope {
-                                None
-                            } else {
-                                batch_context.target_application()
-                            },
-                            global_scope,
-                            execution_mode,
-                        );
-                        let result = self.broker.execute_with_profile_in_batch(
-                            BrokerExecutionRequest {
-                                request_id,
-                                session: session.clone(),
-                                lease: lease.clone(),
-                                execution: request,
-                            },
-                            ComputerApprovalProfile::Autonomous,
-                            &batch_context,
-                        );
-                        match result {
-                            Ok(result) => {
-                                let outcome = result.final_outcome;
-                                if include_action_details {
-                                    results.push(json!({
-                                        "index": index,
-                                        "type": action_type_name(&action),
-                                        "outcome": outcome,
-                                        "result": result,
-                                    }));
-                                } else {
-                                    results.push(json!({
-                                        "index": index,
-                                        "type": action_type_name(&action),
-                                        "outcome": outcome,
-                                    }));
-                                }
-                                if outcome != ComputerExecutionOutcome::Performed {
-                                    let _ = self.broker.release_desktop_lease(&lease);
-                                    return computer_use_error_with_results(
-                                        "ACTION_FAILED",
-                                        format!("actions[{index}] returned {outcome:?}"),
-                                        results,
-                                    );
-                                }
-                                let starts_foreground_transition =
-                                    action_changes_foreground(&action);
-                                let commits_foreground_transition = global_input_pending
-                                    && action_commits_foreground_transition(&action);
-                                if requested_target.is_none()
-                                    && (starts_foreground_transition
-                                        || commits_foreground_transition)
-                                {
-                                    // Spotlight is a transient system overlay,
-                                    // not a normal AX window. Do not rebind to
-                                    // an incidental window while it is open;
-                                    // keep the next text/key action global.
-                                    if starts_foreground_transition
-                                        && action_opens_transient_overlay(&action)
-                                    {
-                                        global_input_pending = true;
-                                        foreground_transition_committed = false;
-                                        continue;
-                                    }
-                                    let previous_target = target_id.clone();
-                                    match self.rebind_batch_context(
-                                        &session,
-                                        &lease,
-                                        requested_target.clone(),
-                                        needs_execution,
-                                        target_id.as_ref(),
-                                        execution_mode,
-                                    ) {
-                                        Ok(context) => {
-                                            batch_context = context;
-                                            target_id = batch_context.target_window_id();
-                                            if starts_foreground_transition {
-                                                global_input_pending = false;
-                                                foreground_transition_committed = false;
-                                            } else {
-                                                foreground_transition_committed = true;
-                                                global_input_pending = target_id == previous_target;
-                                            }
-                                            if needs_coordinate_frame {
-                                                match self.capture_current_frame() {
-                                                    Ok(new_frame) => frame = Some(new_frame),
-                                                    Err(error) => {
-                                                        let _ = self
-                                                            .broker
-                                                            .release_desktop_lease(&lease);
-                                                        return error;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(error) => {
-                                            let _ = self.broker.release_desktop_lease(&lease);
-                                            return error;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let _ = self.broker.release_desktop_lease(&lease);
-                                return computer_use_error_with_results(
-                                    error.code(),
-                                    format!("actions[{index}]: {error}"),
-                                    results,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = self.broker.release_desktop_lease(&lease);
-
-        let output = if wants_screenshot {
-            match self.capture_encoded_frame(None) {
-                Ok(output) => Some(output),
-                Err(error) => return error,
-            }
-        } else {
-            None
-        };
-        self.computer_use_output(results, frame.as_ref(), target_id, output)
     }
 
     /// Rebind only after a bounded action that can change the foreground
@@ -1036,79 +521,25 @@ impl McpServer {
         target_id: Option<WindowId>,
         output: Option<EncodedFrame>,
     ) -> Value {
-        let metadata = output.as_ref().map(|output| {
-            frame_metadata_json(
-                &output.frame,
-                &output.screenshot,
-                output.cache_hit,
-                output.encode_micros,
-            )
-        });
+        let metadata = output.as_ref().map(|output| &output.metadata);
         let structured = json!({
             "actions": results,
             "screenshot": metadata,
             "coordinate_frame_id": frame.as_ref().map(|frame| frame.frame_id.clone()),
-            "result_frame_id": output.as_ref().map(|output| output.frame.frame_id.clone()),
+            "result_frame_id": metadata.map(|metadata| &metadata["frame_id"]),
             "window_id": target_id,
         });
-        let mut content = vec![json!({
-            "type": "text",
-            "text": structured.to_string(),
-        })];
-        if let Some(output) = output {
-            content.push(json!({
-                "type": "image",
-                "data": BASE64.encode(&output.screenshot.bytes),
-                "mimeType": output.screenshot.metadata.mime_type,
-            }));
-        }
-        json!({
-            "content": content,
-            "structuredContent": structured,
-            "isError": false,
-        })
+        let text = structured.to_string();
+        tool_success_with_image(structured, text, output.as_ref())
     }
 
-    fn capture_current_frame(&self) -> Result<CaptureFrameMetadata, Value> {
-        let session = self.session()?;
-        match self.broker.capture_frame(&session, None) {
-            Ok(frame) => {
-                self.remember_frame(&frame);
-                Ok(frame)
-            }
-            Err(error) => Err(tool_broker_error(&error)),
-        }
-    }
-
-    fn capture_encoded_frame(
+    fn capture_current_frame(
         &self,
-        screen_id: Option<alice_computer_use_core::ScreenId>,
-    ) -> Result<EncodedFrame, Value> {
-        let session = self.session()?;
-        let frame = match self.broker.capture_frame(&session, screen_id) {
-            Ok(frame) => frame,
-            Err(error) => return Err(tool_broker_error(&error)),
-        };
-        self.remember_frame(&frame);
-        let encoded = match self
-            .broker
-            .encode_frame(&session, &frame.frame_id, FrameEncoding::Png)
-        {
-            Ok(encoded) => encoded,
-            Err(error) => return Err(tool_broker_error(&error)),
-        };
-        Ok(EncodedFrame {
-            frame,
-            screenshot: encoded.screenshot,
-            cache_hit: encoded.cache_hit,
-            encode_micros: encoded.encode_micros,
-        })
-    }
-
-    fn remember_frame(&self, frame: &CaptureFrameMetadata) {
-        if let Ok(mut current) = self.last_frame.lock() {
-            *current = Some(frame.clone());
-        }
+        session: &BrokerSessionRef,
+    ) -> Result<CaptureFrameMetadata, Value> {
+        self.broker
+            .capture_frame(session, None)
+            .map_err(|error| tool_broker_error(&error))
     }
 
     fn validate(&self, arguments: Value) -> Value {
@@ -1127,33 +558,37 @@ impl McpServer {
         if element_id.is_none() && window_id.is_none() {
             return tool_error("INVALID_ARGUMENTS", "element_id or window_id is required");
         }
-        if let Some(window_id) = window_id {
-            let session = match self.session() {
-                Ok(session) => session,
-                Err(error) => return error,
-            };
-            match self
-                .broker
-                .window_list(&session)
-                .map(|windows| windows.into_iter().any(|window| window.id == window_id))
-            {
-                Ok(true) => {}
-                Ok(false) => return tool_error("INVALID_WINDOW", "window is not current"),
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(error) => return error,
+        };
+        if let Some(id) = &window_id {
+            match self.broker.window_list(&session) {
+                Ok(windows) if windows.iter().any(|window| &window.id == id) => {}
+                Ok(_) => return tool_error("INVALID_WINDOW", "window is not current"),
                 Err(error) => return tool_broker_error(&error),
             }
         }
         if let Some(element_id) = element_id {
-            let session = match self.session() {
-                Ok(session) => session,
-                Err(error) => return error,
-            };
-            match self.broker.validate_element(&session, &element_id) {
-                Ok(()) => tool_success(
-                    json!({ "valid": true, "element_id": element_id }),
-                    "element is current",
-                ),
-                Err(error) => tool_broker_error(&error),
+            if let Err(error) = self.broker.validate_element(&session, &element_id) {
+                return tool_broker_error(&error);
             }
+            if let Some(id) = &window_id {
+                match self.broker.resolve_element_window(&session, &element_id) {
+                    Ok(owner) if &owner == id => {}
+                    Ok(_) => {
+                        return tool_error(
+                            "WINDOW_MISMATCH",
+                            "element does not belong to window_id",
+                        )
+                    }
+                    Err(error) => return tool_broker_error(&error),
+                }
+            }
+            tool_success(
+                json!({ "valid": true, "element_id": element_id }),
+                "element is current",
+            )
         } else {
             tool_success(json!({ "valid": true }), "window is current")
         }
@@ -1176,11 +611,13 @@ struct ObjectArgs {
 
 impl ObjectArgs {
     fn new(value: Value) -> Result<Self, Value> {
-        value
-            .as_object()
-            .cloned()
-            .map(|value| Self { value })
-            .ok_or_else(|| tool_error("INVALID_ARGUMENTS", "tool arguments must be an object"))
+        match value {
+            Value::Object(value) => Ok(Self { value }),
+            _ => Err(tool_error(
+                "INVALID_ARGUMENTS",
+                "tool arguments must be an object",
+            )),
+        }
     }
 
     fn object(&self, name: &str) -> Result<&Map<String, Value>, Value> {
@@ -1242,8 +679,8 @@ impl ObjectArgs {
         match self
             .value
             .get("strategy")
-            .and_then(Value::as_str)
-            .unwrap_or("prefer_semantic")
+            .map_or(Some("prefer_semantic"), Value::as_str)
+            .ok_or_else(|| tool_error("INVALID_ARGUMENTS", "strategy must be a string"))?
         {
             "semantic_only" => Ok(ComputerExecutionStrategy::SemanticOnly),
             "pixel_only" => Ok(ComputerExecutionStrategy::PixelOnly),
@@ -1260,8 +697,8 @@ impl ObjectArgs {
         match self
             .value
             .get("fallback_policy")
-            .and_then(Value::as_str)
-            .unwrap_or("deny")
+            .map_or(Some("deny"), Value::as_str)
+            .ok_or_else(|| tool_error("INVALID_ARGUMENTS", "fallback_policy must be a string"))?
         {
             "allow" => Ok(ComputerFallbackPolicy::Allow),
             "deny" => Ok(ComputerFallbackPolicy::Deny),
@@ -1274,12 +711,14 @@ impl ObjectArgs {
     }
 
     fn execution_mode(&self) -> Result<ComputerExecutionMode, Value> {
-        match self
-            .value
-            .get("execution_mode")
-            .and_then(Value::as_str)
-            .unwrap_or("background_preferred")
-        {
+        let mode = match self.value.get("execution_mode") {
+            None => "background_preferred",
+            Some(value) => value.as_str().ok_or_else(|| {
+                tool_error("INVALID_ARGUMENTS", "execution_mode must be a string")
+            })?,
+        };
+        match mode {
+            "background_only" => Ok(ComputerExecutionMode::BackgroundOnly),
             "background_preferred" => Ok(ComputerExecutionMode::BackgroundPreferred),
             "takeover_only" => Ok(ComputerExecutionMode::TakeoverOnly),
             value => Err(tool_error(
@@ -1329,14 +768,23 @@ fn coordinate_field(object: &Map<String, Value>, name: &str) -> Result<Coordinat
 }
 
 fn mouse_button_field(object: &Map<String, Value>, name: &str) -> Result<MouseButton, Value> {
-    match object.get(name).and_then(Value::as_str).unwrap_or("left") {
-        "left" => Ok(MouseButton::Left),
-        "right" => Ok(MouseButton::Right),
-        "middle" => Ok(MouseButton::Middle),
-        value => Err(tool_error(
+    parse_mouse_button(object.get(name)).ok_or_else(|| {
+        tool_error(
             "INVALID_ARGUMENTS",
-            format!("intent.{name} must be left, right, or middle; got {value}"),
-        )),
+            format!("intent.{name} must be left, right, or middle"),
+        )
+    })
+}
+
+fn parse_mouse_button(value: Option<&Value>) -> Option<MouseButton> {
+    let Some(value) = value else {
+        return Some(MouseButton::Left);
+    };
+    match value.as_str()? {
+        "left" => Some(MouseButton::Left),
+        "right" => Some(MouseButton::Right),
+        "middle" => Some(MouseButton::Middle),
+        _ => None,
     }
 }
 
@@ -1358,8 +806,10 @@ fn parse_computer_use_action(
                 .get("duration_ms")
                 .map(|value| integer_u32_value(value, "duration_ms"))
                 .transpose()?
-                .unwrap_or(1_000)
-                .min(10_000);
+                .unwrap_or(1_000);
+            if duration_ms > 10_000 {
+                return Err(tool_error("INVALID_ACTION", "duration_ms exceeds 10000"));
+            }
             Ok(ComputerUseStep::Wait(Duration::from_millis(
                 duration_ms as u64,
             )))
@@ -1575,7 +1025,7 @@ fn batch_execution_request(
 }
 
 fn background_execution_enabled(mode: ComputerExecutionMode) -> bool {
-    cfg!(target_os = "macos") && mode == ComputerExecutionMode::BackgroundPreferred
+    cfg!(target_os = "macos") && mode.allows_background()
 }
 
 fn clear_window_target(action: ComputerAction) -> ComputerAction {
@@ -1613,16 +1063,36 @@ fn application_scoped_input(action: &ComputerAction) -> bool {
 }
 
 fn action_changes_foreground(action: &ComputerAction) -> bool {
-    let keys = match action {
-        ComputerAction::Hotkey { keys, .. } => keys,
-        _ => return false,
+    action.is_desktop_shortcut()
+}
+
+fn check_execution_mode(request: &ComputerExecutionRequest) -> Result<(), Value> {
+    let action = match &request.intent {
+        ComputerExecutionIntent::Pixel { action, .. } => Some(action),
+        ComputerExecutionIntent::Semantic(_) => None,
     };
-    let has = |key: &str| keys.iter().any(|value| value == key);
-    // These shortcuts are handled by the desktop/window manager.  They must
-    // remain global; subsequent actions are rebound to the newly foreground
-    // application instead of being posted to the old PID.
-    (has("meta") && (has("tab") || has("space") || has("w") || has("q")))
-        || (has("alt") && has("tab"))
+    check_background_action(request.execution_mode, action)
+}
+
+fn check_background_action(
+    mode: ComputerExecutionMode,
+    action: Option<&ComputerAction>,
+) -> Result<(), Value> {
+    if mode == ComputerExecutionMode::BackgroundOnly {
+        if !cfg!(target_os = "macos") {
+            return Err(tool_error(
+                "BACKGROUND_UNAVAILABLE",
+                "This backend has no background input provider",
+            ));
+        }
+        if action.is_some_and(|action| !action.is_background_candidate()) {
+            return Err(tool_error(
+                "BACKGROUND_UNAVAILABLE",
+                "This action requires foreground input",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn action_opens_transient_overlay(action: &ComputerAction) -> bool {
@@ -1705,7 +1175,7 @@ fn screenshot_coordinate_value(
     }
     let pair = value
         .as_array()
-        .filter(|pair| pair.len() >= 2)
+        .filter(|pair| pair.len() == 2)
         .ok_or_else(|| {
             tool_error(
                 "INVALID_ACTION",
@@ -1786,15 +1256,12 @@ fn integer_i32_value(value: &Value, name: &str) -> Result<i32, Value> {
 }
 
 fn mouse_button_value(object: &Map<String, Value>, name: &str) -> Result<MouseButton, Value> {
-    match object.get(name).and_then(Value::as_str).unwrap_or("left") {
-        "left" => Ok(MouseButton::Left),
-        "right" => Ok(MouseButton::Right),
-        "middle" => Ok(MouseButton::Middle),
-        value => Err(tool_error(
+    parse_mouse_button(object.get(name)).ok_or_else(|| {
+        tool_error(
             "INVALID_ACTION",
-            format!("{name} must be left, right, or middle; got {value}"),
-        )),
-    }
+            format!("{name} must be left, right, or middle"),
+        )
+    })
 }
 
 fn key_array(object: &Map<String, Value>, name: &str) -> Result<Vec<String>, Value> {
@@ -1807,12 +1274,15 @@ fn key_array(object: &Map<String, Value>, name: &str) -> Result<Vec<String>, Val
     values
         .iter()
         .map(|value| {
-            let key = value.as_str().ok_or_else(|| {
-                tool_error(
-                    "INVALID_ACTION",
-                    format!("{name} must contain only strings"),
-                )
-            })?;
+            let key = value
+                .as_str()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    tool_error(
+                        "INVALID_ACTION",
+                        format!("{name} must contain non-empty key names"),
+                    )
+                })?;
             Ok(normalize_key_name(key))
         })
         .collect()
@@ -1832,14 +1302,20 @@ fn normalize_key_name(key: &str) -> String {
 }
 
 fn mcp_execution_profile() -> ComputerApprovalProfile {
-    let require_approval = env::var("ALICE_COMPUTER_MCP_REQUIRE_APPROVAL")
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        });
+    approval_profile(
+        env::var("ALICE_COMPUTER_MCP_REQUIRE_APPROVAL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn approval_profile(setting: Option<&str>) -> ComputerApprovalProfile {
+    let require_approval = setting.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
     if require_approval {
         ComputerApprovalProfile::Conservative
     } else {
@@ -1912,29 +1388,109 @@ fn tool_error_message(error: Value) -> String {
         .to_owned()
 }
 
-fn computer_use_error_with_results(
-    code: impl Into<String>,
-    message: String,
-    results: Vec<Value>,
-) -> Value {
-    let code = code.into();
+fn initialize_result(params: Option<&Value>) -> Value {
+    let requested = params.and_then(|p| p["protocolVersion"].as_str());
+    let protocol = match requested {
+        Some("2024-11-05") | None => "2024-11-05",
+        Some("2025-06-18") => "2025-06-18",
+        _ => "2025-11-25",
+    };
     json!({
-        "content": [{ "type": "text", "text": format!("{code}: {message}") }],
-        "structuredContent": { "error": { "code": code, "message": message }, "actions": results },
-        "isError": true,
-    })
-}
-
-fn initialize_result() -> Value {
-    json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": protocol,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
     })
 }
 
-fn tool_definitions() -> Vec<Value> {
-    vec![
+/// Use the same key sets advertised by tools/list. A misspelled capture_id
+/// or execution_mode must not silently turn into an unbound/default action.
+fn check_argument_keys(schema: &Value, input: &Value) -> Result<(), Value> {
+    // Drag points accept either an [x,y] pair or a closed {x,y} object.
+    if let Some(variants) = schema["anyOf"].as_array() {
+        if let Some(variant) = variants.iter().find(|variant| {
+            (input.is_object() && variant["type"] == "object")
+                || (input.is_array() && variant["type"] == "array")
+        }) {
+            return check_argument_keys(variant, input);
+        }
+    }
+    if let Some(fields) = input
+        .as_object()
+        .filter(|_| schema["additionalProperties"] == false)
+    {
+        for (key, value) in fields {
+            let Some(child) = schema["properties"].get(key) else {
+                let message = if key == "frame_id" || key == "capture_id" {
+                    "Use capture_id at the top level of computer_use for one pointer action"
+                } else {
+                    "Unknown argument. Check the input schema in tools/list."
+                };
+                return Err(tool_error("INVALID_ARGUMENTS", message));
+            };
+            check_argument_keys(child, value)?;
+        }
+    } else if let (Some(items), Some(values)) = (schema.get("items"), input.as_array()) {
+        for value in values {
+            check_argument_keys(items, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn tool_definitions() -> &'static [Value] {
+    static TOOLS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(build_tool_definitions)
+}
+
+fn build_tool_definitions() -> Vec<Value> {
+    let actions = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 64,
+        "items": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["click", "double_click", "scroll", "type", "wait", "keypress", "drag", "move", "screenshot"]
+                },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                "keys": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "text": { "type": "string" },
+                "scroll_x": { "type": "integer" },
+                "scroll_y": { "type": "integer" },
+                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                "path": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "required": ["x", "y"],
+                                "properties": {
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" }
+                                },
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "items": { "type": "number" }
+                            }
+                        ]
+                    }
+                }
+            },
+            "additionalProperties": false
+        }
+    });
+    let mut tools = vec![
         tool_definition(
             "computer_health",
             "Read sidecar health and adapter session status.",
@@ -1942,14 +1498,27 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_definition(
             "computer_observe",
-            "Enumerate windows and optionally observe one semantic window.",
+            "Enumerate windows. With window_id, optionally include the semantic tree. include_screenshot encodes the same primary display frame as a PNG, including the whole desktop on that display.",
             json!({
                 "type": "object",
                 "properties": {
                     "window_id": { "type": "string", "description": "Opaque session-scoped window id." },
                     "semantic": { "type": "boolean", "default": false },
+                    "compact": { "type": "boolean", "default": false, "description": "With semantic=true, omit null element fields, child_ids and unsupported capabilities. Keep parent_id, IDs, state and bounds." },
+                    "query": {
+                        "type": "object", "additionalProperties": false, "minProperties": 1,
+                        "description": "With semantic=true, return matching elements only within the bounded tree. All filters must match. Inspect query.matched_count and truncated before acting.",
+                        "properties": {
+                            "role": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Exact role, case-insensitive." },
+                            "text": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Case-insensitive substring of name, text_summary or value_summary." },
+                            "actionable_only": { "type": "boolean", "description": "Require an enabled, onscreen element with a semantic action or focus support." }
+                        }
+                    },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "With query, poll for a match within this budget. Default one read. Timeout returns an empty result and query.timed_out=true." },
                     "capabilities": { "type": "boolean", "default": false, "description": "Read-only application capability profile for the scoped window." },
-                    "screenshot_metadata": { "type": "boolean", "default": false },
+                    "display_metadata": { "type": "boolean", "default": false, "description": "List displays, their geometry and topology without taking a screenshot." },
+                    "screenshot_metadata": { "type": "boolean", "default": false, "description": "Capture the primary display and return frame metadata without a PNG." },
+                    "include_screenshot": { "type": "boolean", "default": false, "description": "Return the primary display PNG with metadata and a one-use capture_id when a target exists." },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 64, "default": 6 },
                     "max_elements": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 256 }
                 },
@@ -1981,7 +1550,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "strategy": { "type": "string", "enum": ["semantic_only", "pixel_only", "prefer_semantic", "prefer_pixel"], "default": "prefer_semantic" },
                     "fallback_policy": { "type": "string", "enum": ["allow", "deny", "require_explicit"], "default": "deny" },
-                    "execution_mode": { "type": "string", "enum": ["background_preferred", "takeover_only"], "default": "background_preferred", "description": "Prefer app/Accessibility-scoped execution without activating or moving the real pointer; takeover_only is a compatibility escape hatch." }
+                    "execution_mode": { "type": "string", "enum": ["background_preferred", "background_only", "takeover_only"], "default": "background_preferred", "description": "Use background_only to refuse activation and global input. macOS only." }
                 },
                 "additionalProperties": false
             }),
@@ -1997,6 +1566,18 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Optional opaque session-scoped foreground window id."
                     },
+                    "browser_target_id": {
+                        "type": "string", "minLength":1, "maxLength":128,
+                        "description": "With browser_tab_id and explicit window_id from browser_desktop, require the selected browser tab and owned native window before each input."
+                    },
+                    "browser_tab_id": {
+                        "type": "string", "minLength":1, "maxLength":128,
+                        "description": "Selected tab for guarded desktop input. No global shortcuts. Refresh browser refs after native actions."
+                    },
+                    "capture_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "For one pointer action, use the latest PNG's coordinates on its actual display. Consumed once, expires after 60s. Observe again if rejected."
+                    },
                     "include_screenshot": {
                         "type": "boolean",
                         "description": "Return a fresh PNG after the batch. When omitted, pointer batches and explicit screenshot actions return an image; keyboard/text-only batches remain compact."
@@ -2008,64 +1589,18 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "execution_mode": {
                         "type": "string",
-                        "enum": ["background_preferred", "takeover_only"],
+                        "enum": ["background_preferred", "background_only", "takeover_only"],
                         "default": "background_preferred",
-                        "description": "Prefer background execution on macOS; takeover_only forces the legacy foreground path."
+                        "description": "On macOS, background_only refuses global input and takeover. takeover_only requires the foreground."
                     },
-                    "actions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 64,
-                        "items": {
-                            "type": "object",
-                            "required": ["type"],
-                            "properties": {
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["click", "double_click", "scroll", "type", "wait", "keypress", "drag", "move", "screenshot"]
-                                },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
-                                "keys": { "type": "array", "items": { "type": "string" } },
-                                "text": { "type": "string" },
-                                "scroll_x": { "type": "integer" },
-                                "scroll_y": { "type": "integer" },
-                                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
-                                "path": {
-                                    "type": "array",
-                                    "minItems": 2,
-                                    "items": {
-                                        "anyOf": [
-                                            {
-                                                "type": "object",
-                                                "required": ["x", "y"],
-                                                "properties": {
-                                                    "x": { "type": "number" },
-                                                    "y": { "type": "number" }
-                                                },
-                                                "additionalProperties": false
-                                            },
-                                            {
-                                                "type": "array",
-                                                "minItems": 2,
-                                                "maxItems": 2,
-                                                "items": { "type": "number" }
-                                            }
-                                        ]
-                                    }
-                                }
-                            },
-                            "additionalProperties": false
-                        }
-                    }
+                    "actions": actions
                 },
                 "additionalProperties": false
             }),
         ),
         tool_definition(
             "computer_screenshot",
-            "Capture a PNG screenshot through the sidecar and return MCP image content.",
+            "Capture a display PNG. Use metadata.capture_id for one pointer action targeting the observed active window.",
             json!({
                 "type": "object",
                 "properties": { "screen_id": { "type": "string" } },
@@ -2074,7 +1609,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_definition(
             "computer_validate",
-            "Validate a current opaque window or semantic element id without refreshing or rebinding it.",
+            "Validate a window or element without rebinding it. When both IDs are supplied, check that the window owns the element.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2085,7 +1620,9 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
-    ]
+    ];
+    tools.extend(browser::definitions());
+    tools
 }
 
 fn tool_definition(name: &str, description: &str, input_schema: Value) -> Value {
@@ -2093,11 +1630,25 @@ fn tool_definition(name: &str, description: &str, input_schema: Value) -> Value 
 }
 
 fn tool_success(structured: Value, text: &str) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": structured,
-        "isError": false,
-    })
+    tool_success_with_image(structured, text, None)
+}
+
+fn tool_success_with_image(
+    structured: Value,
+    text: impl Into<String>,
+    output: Option<&EncodedFrame>,
+) -> Value {
+    // Move already-serialized trees into content instead of cloning their text.
+    let mut item = json!({ "type": "text" });
+    item["text"] = Value::String(text.into());
+    let mut content = vec![item];
+    if let Some(output) = output {
+        content.push(output.image());
+    }
+    let mut result = json!({"isError":false});
+    result["content"] = Value::Array(content);
+    result["structuredContent"] = structured;
+    result
 }
 
 fn tool_error(code: impl Into<String>, message: impl Into<String>) -> Value {
@@ -2127,35 +1678,20 @@ fn tool_broker_error(error: &BrokerError) -> Value {
     })
 }
 
-fn execution_tool_result(result: alice_computer_use_core::ComputerExecutionResult) -> Value {
-    let is_error = matches!(
-        result.final_outcome,
-        ComputerExecutionOutcome::StaleElement
-            | ComputerExecutionOutcome::UnknownElement
-            | ComputerExecutionOutcome::ElementUnavailable
-            | ComputerExecutionOutcome::Disabled
-            | ComputerExecutionOutcome::ReadOnly
-            | ComputerExecutionOutcome::InvalidValue
-            | ComputerExecutionOutcome::WindowNotForeground
-            | ComputerExecutionOutcome::FocusDenied
-            | ComputerExecutionOutcome::VerificationFailed
-            | ComputerExecutionOutcome::OutcomeUnknown
-            | ComputerExecutionOutcome::InvalidRequest
-            | ComputerExecutionOutcome::InvalidTarget
-            | ComputerExecutionOutcome::BackendError
-            | ComputerExecutionOutcome::IntegrityMismatch
-            | ComputerExecutionOutcome::ElevationRequired
-            | ComputerExecutionOutcome::UipiDenied
-            | ComputerExecutionOutcome::ProtectedDesktop
-            | ComputerExecutionOutcome::SecurityContextUnavailable
-            | ComputerExecutionOutcome::TargetUnavailable
-    );
-    let structured = serde_json::to_value(&result).unwrap_or_else(|error| {
-        json!({
-            "final_outcome": "backend_error",
-            "error": { "code": "SERIALIZATION_ERROR", "message": error.to_string() }
-        })
-    });
+fn execution_tool_result(
+    result: alice_computer_use_core::ComputerExecutionResult,
+    mode: ComputerExecutionMode,
+) -> Value {
+    let is_error = result.final_outcome != ComputerExecutionOutcome::Performed;
+    let mut structured = match serde_json::to_value(&result) {
+        Ok(structured) => structured,
+        Err(error) => return tool_error("SERIALIZATION_ERROR", error.to_string()),
+    };
+    if mode == ComputerExecutionMode::BackgroundOnly
+        && result.final_outcome == ComputerExecutionOutcome::Unsupported
+    {
+        structured["error"] = json!({"code":"BACKGROUND_UNAVAILABLE", "message":result.explanation, "retryable":false});
+    }
     json!({
         "content": [{ "type": "text", "text": result.explanation }],
         "structuredContent": structured,
@@ -2183,58 +1719,6 @@ fn sidecar_path() -> PathBuf {
     }
 }
 
-fn run() -> AdapterResult<()> {
-    let server = McpServer::new(sidecar_path());
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let count = input
-            .read_line(&mut line)
-            .map_err(|error| format!("MCP stdin read failed: {error}"))?;
-        if count == 0 {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let request = match serde_json::from_str::<JsonRpcRequest>(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": json_rpc_error(-32700, format!("invalid JSON: {error}")),
-                });
-                serde_json::to_writer(&mut output, &response)
-                    .map_err(|write_error| format!("MCP stdout write failed: {write_error}"))?;
-                output
-                    .write_all(b"\n")
-                    .map_err(|write_error| format!("MCP stdout write failed: {write_error}"))?;
-                output
-                    .flush()
-                    .map_err(|write_error| format!("MCP stdout flush failed: {write_error}"))?;
-                continue;
-            }
-        };
-        if let Some(response) = server.handle(request) {
-            serde_json::to_writer(&mut output, &response)
-                .map_err(|error| format!("MCP stdout write failed: {error}"))?;
-            output
-                .write_all(b"\n")
-                .map_err(|error| format!("MCP stdout write failed: {error}"))?;
-            output
-                .flush()
-                .map_err(|error| format!("MCP stdout flush failed: {error}"))?;
-        }
-    }
-    server.shutdown();
-    Ok(())
-}
-
 fn main() {
     #[cfg(windows)]
     if let Err(error) = WinNativeBackend::attach_to_input_desktop() {
@@ -2244,7 +1728,10 @@ fn main() {
         // protected and the broker refuses side effects.
         eprintln!("{SERVER_NAME}: interactive desktop attach skipped: {error}");
     }
-    if let Err(error) = run() {
+    let server = McpServer::new(sidecar_path());
+    let result = stdio::serve(&server, io::stdin().lock(), io::stdout().lock());
+    drop(server);
+    if let Err(error) = result {
         eprintln!("{SERVER_NAME}: {error}");
         process::exit(1);
     }
@@ -2265,6 +1752,7 @@ mod tests {
         ));
         let initialize = server
             .handle(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
                 id: Some(json!(1)),
                 method: "initialize".into(),
                 params: None,
@@ -2274,6 +1762,7 @@ mod tests {
 
         let health = server
             .handle(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
                 id: Some(json!(2)),
                 method: "tools/call".into(),
                 params: Some(json!({
@@ -2301,6 +1790,7 @@ mod tests {
         ));
         let result = server
             .handle(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
                 id: Some(json!(1)),
                 method: "tools/call".into(),
                 params: Some(json!({
@@ -2327,7 +1817,13 @@ mod tests {
     #[test]
     fn computer_use_tool_exposes_the_standard_action_vocabulary() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|t| t["name"].as_str().unwrap().starts_with("computer_"))
+                .count(),
+            6
+        );
         assert!(!tools
             .iter()
             .any(|tool| tool["name"] == "computer_capabilities"));
@@ -2362,9 +1858,28 @@ mod tests {
             observe["inputSchema"]["properties"]["capabilities"]["type"],
             "boolean"
         );
+        assert_eq!(
+            observe["inputSchema"]["properties"]["include_screenshot"]["default"],
+            false
+        );
+        assert_eq!(
+            computer_use["inputSchema"]["properties"]["capture_id"]["type"],
+            "string"
+        );
+        for tool in tools
+            .iter()
+            .filter(|t| t["name"] == "computer_use" || t["name"] == "computer_execute")
+        {
+            let modes = &tool["inputSchema"]["properties"]["execution_mode"];
+            assert_eq!(modes["default"], "background_preferred");
+            assert!(modes["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("background_only")));
+        }
     }
 
-    fn test_frame() -> CaptureFrameMetadata {
+    pub(super) fn test_frame() -> CaptureFrameMetadata {
         CaptureFrameMetadata {
             frame_id: FrameId::new("frame-1"),
             display_id: DisplayId::new("display-1"),
@@ -2381,6 +1896,19 @@ mod tests {
             captured_at: Some(SystemTime::UNIX_EPOCH),
             content_revision: 1,
             stale_topology: false,
+        }
+    }
+
+    #[test]
+    fn invalid_pointer_and_keyboard_fields_cannot_be_defaulted_to_real_actions() {
+        let frame = test_frame();
+        for action in [
+            json!({"type":"click","button":false,"x":10,"y":20}),
+            json!({"type":"drag","path":[[0,0,4],[1,1]]}),
+            json!({"type":"keypress","keys":["  "]}),
+            json!({"type":"wait","duration_ms":10001}),
+        ] {
+            assert!(parse_computer_use_action(&action, Some(&frame), None).is_err());
         }
     }
 
@@ -2496,7 +2024,13 @@ mod tests {
 
     #[test]
     fn approval_profile_defaults_to_autonomous_for_stdio() {
-        assert_eq!(mcp_execution_profile(), ComputerApprovalProfile::Autonomous);
+        assert_eq!(approval_profile(None), ComputerApprovalProfile::Autonomous);
+        for setting in ["1", "True", " yes "] {
+            assert_eq!(
+                approval_profile(Some(setting)),
+                ComputerApprovalProfile::Conservative
+            );
+        }
     }
 
     #[test]

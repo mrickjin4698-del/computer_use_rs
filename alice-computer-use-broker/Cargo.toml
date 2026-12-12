@@ -8,8 +8,10 @@ publish = false
 
 [features]
 interactive-e2e = []
+browser = ["dep:alice-computer-browser"]
 
 [dependencies]
+alice-computer-browser = { path = "../alice-computer-browser", optional = true }
 alice-computer-use-core = { path = "../alice-computer-use-core" }
 alice-computer-use-sidecar-client = { path = "../alice-computer-use-sidecar-client" }
 serde = { version = "1", features = ["derive"] }

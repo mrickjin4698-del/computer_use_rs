@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 alice-computer-use-core = { path = "../alice-computer-use-core" }
-alice-computer-use-broker = { path = "../alice-computer-use-broker" }
+alice-computer-use-broker = { path = "../alice-computer-use-broker", features = ["browser"] }
 alice-computer-use-runtime = { path = "../alice-computer-use-runtime" }
 alice-computer-use-sidecar-client = { path = "../alice-computer-use-sidecar-client" }
 base64 = "0.22"
@@ -23,11 +23,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+alice-computer-use-sidecar-protocol = { path = "../alice-computer-use-sidecar-protocol" }
 png = "0.18"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
+
+[[test]]
+name = "capture_stdio"
+harness = false
 
 [[example]]
 name = "r4_mcp_e2e"

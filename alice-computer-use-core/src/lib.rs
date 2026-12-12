@@ -1166,7 +1166,16 @@ pub enum ComputerExecutionStrategy {
 pub enum ComputerExecutionMode {
     #[default]
     BackgroundPreferred,
+    /// Refuse actions requiring activation, a global input event or a real
+    /// pointer. A backend without a background provider must reject this mode.
+    BackgroundOnly,
     TakeoverOnly,
+}
+
+impl ComputerExecutionMode {
+    pub fn allows_background(self) -> bool {
+        matches!(self, Self::BackgroundPreferred | Self::BackgroundOnly)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1251,6 +1260,10 @@ impl ComputerExecutionRequest {
         self
     }
 
+    pub fn background_only(self) -> Self {
+        self.with_execution_mode(ComputerExecutionMode::BackgroundOnly)
+    }
+
     pub fn with_execution_mode(mut self, mode: ComputerExecutionMode) -> Self {
         self.execution_mode = mode;
         self
@@ -1262,7 +1275,7 @@ impl ComputerExecutionRequest {
     }
 
     pub fn allows_background(&self) -> bool {
-        self.execution_mode == ComputerExecutionMode::BackgroundPreferred
+        self.execution_mode.allows_background()
     }
 
     pub fn target_application(&self) -> Option<&ApplicationIdentity> {
@@ -1535,6 +1548,41 @@ pub enum ComputerAction {
     },
 }
 
+impl ComputerAction {
+    /// The subset with a scoped provider in the current native runtimes.
+    /// Standalone key-down/up cannot promise scoped cleanup on interruption.
+    pub fn is_background_candidate(&self) -> bool {
+        matches!(
+            self,
+            Self::MovePointer { .. }
+                | Self::Click { .. }
+                | Self::DoubleClick { .. }
+                | Self::Scroll { .. }
+                | Self::TypeText { .. }
+                | Self::KeyPress { .. }
+                | Self::Hotkey { .. }
+                | Self::HoldKey { .. }
+        ) && !self.is_desktop_shortcut()
+    }
+
+    /// Shortcuts that the adapter routes through the desktop instead of
+    /// sending them to the currently bound application.
+    pub fn is_desktop_shortcut(&self) -> bool {
+        let Self::Hotkey { keys, .. } = self else {
+            return false;
+        };
+        let has = |names: &[&str]| {
+            keys.iter().any(|key| {
+                names
+                    .iter()
+                    .any(|name| key.trim().eq_ignore_ascii_case(name))
+            })
+        };
+        (has(&["meta", "cmd", "command", "win", "windows"]) && has(&["tab", "space", "w", "q"]))
+            || (has(&["alt", "option"]) && has(&["tab"]))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionStatus {
@@ -1684,6 +1732,20 @@ mod tests {
             .remove("execution_mode");
         let decoded: ComputerExecutionRequest = serde_json::from_value(legacy).unwrap();
         assert!(decoded.allows_background());
+        let strict = decoded.clone().background_only();
+        assert!(strict.allows_background());
+        assert_eq!(
+            serde_json::to_value(&strict).unwrap()["execution_mode"],
+            "background_only"
+        );
+        assert_eq!(
+            serde_json::from_value::<ComputerExecutionRequest>(
+                serde_json::to_value(&strict).unwrap()
+            )
+            .unwrap(),
+            strict
+        );
+        assert!(!decoded.clone().takeover_only().allows_background());
         assert_eq!(
             decoded.takeover_only().execution_mode,
             ComputerExecutionMode::TakeoverOnly

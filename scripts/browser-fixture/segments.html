@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Snapshot segments</title>
+<style>
+  #text { white-space: nowrap; overflow: hidden; }
+</style>
+<main aria-label="Directory">
+  <p id="status">Loading</p>
+  <nav aria-label="Navigation"><button>Entry outside</button></nav>
+  <section aria-label="Results">
+    <p>Only in results</p>
+    <button>Entry 1</button>
+    <button>Entry 2</button>
+    <button>Entry 3</button>
+    <button>Entry 4</button>
+    <button>Entry 5</button>
+    <button>Entry 6</button>
+    <button>Entry 7</button>
+  </section>
+  <article aria-label="Long text">
+    <p id="text"></p>
+    <button>After long text</button>
+  </article>
+</main>
+<script>
+  const statusLine = document.querySelector("#status");
+  const updates = new BroadcastChannel("segment-changes");
+  if (location.search === "?change") {
+    updates.onmessage = event => {
+      if (event.data === "changed") statusLine.textContent = "Change confirmed";
+    };
+    updates.postMessage("change");
+  } else {
+    document.querySelector("#text").textContent =
+      "x".repeat(1023) + "😄" + "分页".repeat(15000) + "End";
+    updates.onmessage = event => {
+      if (event.data === "change") {
+        document.querySelector("section button").textContent = "Updated entry";
+        updates.postMessage("changed");
+      }
+    };
+    statusLine.textContent = "Segments ready";
+  }
+</script>

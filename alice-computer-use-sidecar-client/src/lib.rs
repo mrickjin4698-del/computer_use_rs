@@ -6,16 +6,16 @@
 use alice_computer_use_core::{
     ApplicationCapabilityProfile, CaptureFrameMetadata, ComputerAction, ComputerActionResult,
     ComputerExecutionRequest, ComputerExecutionResult, ComputerObservation, ComputerSessionId,
-    ElementId, FrameEncoding, FrameEncodingResult, FrameId, FrameMetadataResult, Screenshot,
-    SemanticAction, SemanticActionResult, SemanticObservation, SemanticObservationLimits, Window,
-    WindowId,
+    DisplayTopology, ElementId, FrameEncoding, FrameEncodingResult, FrameId, FrameMetadataResult,
+    Screenshot, SemanticAction, SemanticActionResult, SemanticObservation,
+    SemanticObservationLimits, Window, WindowId,
 };
 pub use alice_computer_use_sidecar_protocol::HealthResult;
 use alice_computer_use_sidecar_protocol::{
     decode_json, error_response, read_frame, transport_error, write_frame, ActionParams,
     CapabilityProbeParams, ExecutionPerformParams, FrameCaptureParams, FrameCaptureResult,
-    FrameEncodeParams, FrameEncodeResult, FrameIdParams, HelloResult, RpcError, RpcRequest,
-    RpcResponse, ScreenshotParams, SemanticActionParams, SemanticObserveParams,
+    FrameEncodeParams, FrameEncodeRequest, FrameEncodeResult, FrameIdParams, HelloResult, RpcError,
+    RpcRequest, RpcResponse, ScreenshotParams, SemanticActionParams, SemanticObserveParams,
     SemanticValidateParams, SessionCleanupResult, SessionParams, SessionResult, ShutdownResult,
     BACKEND_NAME, CAPABILITY_CONTRACT_VERSION, PROTOCOL_VERSION,
 };
@@ -355,6 +355,22 @@ impl ComputerSidecarClient {
         )
     }
 
+    /// Read display geometry without capturing or retaining any pixels.
+    pub fn display_topology(
+        &self,
+        session_id: &ComputerSessionId,
+    ) -> Result<DisplayTopology, SidecarError> {
+        self.ensure_session(session_id)?;
+        self.call_typed(
+            "display.topology",
+            serde_json::to_value(SessionParams {
+                session_id: session_id.clone(),
+            })
+            .map_err(|error| SidecarError::InvalidResponse(error.to_string()))?,
+            false,
+        )
+    }
+
     pub fn observe(
         &self,
         session_id: &ComputerSessionId,
@@ -414,10 +430,13 @@ impl ComputerSidecarClient {
         self.ensure_session(session_id)?;
         let result: FrameEncodeResult = self.call_typed(
             "frame.encode",
-            serde_json::to_value(FrameEncodeParams {
-                session_id: session_id.clone(),
-                frame_id: frame_id.clone(),
-                encoding,
+            serde_json::to_value(FrameEncodeRequest {
+                params: FrameEncodeParams {
+                    session_id: session_id.clone(),
+                    frame_id: frame_id.clone(),
+                    encoding,
+                },
+                base64: true,
             })
             .map_err(|error| SidecarError::InvalidResponse(error.to_string()))?,
             false,
@@ -662,6 +681,7 @@ impl ComputerSidecarClient {
             method,
             "health"
                 | "window.list"
+                | "display.topology"
                 | "observe"
                 | "screenshot"
                 | "semantic.observe"
@@ -1268,6 +1288,10 @@ impl ComputerHostSession {
         self.client.observe(&self.id).map_err(Into::into)
     }
 
+    pub fn display_topology(&self) -> Result<DisplayTopology, ComputerHostError> {
+        self.client.display_topology(&self.id).map_err(Into::into)
+    }
+
     pub fn capability_probe(
         &self,
         window_id: &WindowId,
@@ -1407,6 +1431,10 @@ impl ComputerSidecarSession {
 
     pub fn observe(&self) -> Result<ComputerObservation, SidecarError> {
         self.client.observe(&self.id)
+    }
+
+    pub fn display_topology(&self) -> Result<DisplayTopology, SidecarError> {
+        self.client.display_topology(&self.id)
     }
 
     pub fn capture_frame(
@@ -1580,6 +1608,9 @@ mod tests {
     #[test]
     fn only_observation_methods_are_safe_retry_candidates() {
         assert!(ComputerSidecarClient::is_safe_retry_method("health"));
+        assert!(ComputerSidecarClient::is_safe_retry_method(
+            "display.topology"
+        ));
         assert!(ComputerSidecarClient::is_safe_retry_method("screenshot"));
         assert!(!ComputerSidecarClient::is_safe_retry_method("action"));
         assert!(!ComputerSidecarClient::is_safe_retry_method(

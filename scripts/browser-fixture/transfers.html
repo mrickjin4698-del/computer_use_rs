@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser transfers</title>
+<style>
+  label, .covered { display: inline-block; position: relative; }
+  .covered::after { content: ""; position: absolute; inset: 0; background: gray; }
+  iframe { width: 180px; height: 45px; }
+</style>
+<p id="status">Transfers ready</p>
+<label role="button" aria-label="File picker">
+  <input id="single" type="file" aria-label="Single file">
+</label>
+<div id="panel"></div>
+<input type="file" aria-label="Directory" webkitdirectory>
+<input type="file" aria-label="Disabled file" disabled>
+<input type="file" aria-label="Hidden file" hidden>
+<span class="covered"><input type="file" aria-label="Covered file"></span>
+<p>
+  <a download href="/redirect-download">Redirect payload</a>
+  <a href="/payload">Plain link</a>
+  <a download href="http://127.0.0.1:1/payload">Other origin</a>
+  <a download href="data:text/plain,hello">Inline data</a>
+</p>
+<iframe srcdoc="<a href='/payload' download>Child payload</a>"></iframe>
+<script>
+  const panel = document.querySelector("#panel").attachShadow({mode: "open"});
+  panel.innerHTML = `
+    <input type="file" aria-label="Multiple files" multiple>
+    <a download="proposed-name.txt" href="/payload?token=download-canary">Save payload</a>`;
+  const statusLine = document.querySelector("#status");
+  function observe(input, expected, success) {
+    input.onchange = async event => {
+      if (!event.isTrusted || input.files.length !== expected.length) return;
+      for (const [index, file] of Array.from(input.files).entries()) {
+        const [name, content] = expected[index];
+        if (file.name !== name || await file.text() !== content) return;
+      }
+      statusLine.textContent = success;
+    };
+  }
+  const first = ["upload-canary.txt", "first-private-content"];
+  const second = ["附件.txt", "第二份内容"];
+  observe(document.querySelector("#single"), [first], "Verified single upload");
+  observe(panel.querySelector("input"), [first, second], "Verified multiple upload");
+  let clicks = 0;
+  panel.querySelector("a").onclick = event => {
+    if (event.isTrusted) statusLine.textContent = "Trusted download " + ++clicks;
+  };
+</script>

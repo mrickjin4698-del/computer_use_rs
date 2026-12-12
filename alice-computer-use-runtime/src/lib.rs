@@ -36,6 +36,8 @@ pub struct Capability {
     pub detail: &'static str,
 }
 
+// async-trait adds #[must_use] to every generated boxed future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ComputerBackend: Send + Sync + 'static {
     async fn initialize(&mut self) -> Result<(), ComputerError>;

@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Storage fixture</title>
+<p id="state"></p>
+<button id="save">Remember fixture</button>
+<script>
+  const state = document.getElementById("state");
+  const marker = "browser-test=remembered";
+  const remembered = () => localStorage.getItem("fixture") === "stored" &&
+    document.cookie.split("; ").includes(marker);
+  state.textContent = remembered() ? "State persisted" : "Clean storage";
+  document.getElementById("save").onclick = e => {
+    if (!e.isTrusted) return;
+    localStorage.setItem("fixture", "stored");
+    document.cookie = marker + "; Max-Age=3600; SameSite=Strict; Path=/";
+    state.textContent = remembered() ? "State saved" : "Save failed";
+  };
+</script>

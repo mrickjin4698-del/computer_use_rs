@@ -2,6 +2,7 @@
 name = "alice-computer-use-runtime"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 license = "Apache-2.0"
 description = "Cross-platform desktop observation and pixel action runtime for Alice Computer Use"
 publish = false

@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Action stability</title>
+<style>
+  .row { margin: 12px; position: relative; width: 320px; }
+  .covered::after { content: ""; position: absolute; inset: 0; background: gray; }
+  @keyframes move { from { transform: translateX(0) } to { transform: translateX(180px) } }
+  @keyframes resize { to { transform: scaleX(1.5) } }
+  .moving { animation: move 300ms linear forwards; }
+  /* Center stays fixed, so checking only the click point would be unsafe. */
+  .resizing { margin-left: 80px; animation: resize 1s linear infinite alternate; }
+</style>
+<p id="state">Loading</p>
+<div class="row"><button id="once">Once</button></div>
+<div class="row"><button id="slide">Slide</button></div>
+<div class="row"><button id="under">Under glass</button></div>
+<div class="row"><button id="replace">Replaced control</button></div>
+<div class="row"><input id="temporary" aria-label="Temporary editor"></div>
+<div class="row"><input class="resizing" id="field" aria-label="Resizing editor"></div>
+<div class="row"><button id="start">Drag start</button></div>
+<div class="row"><button class="resizing">Drag end</button></div>
+<div class="row covered"><button>Always covered</button></div>
+<p id="side">No accidental input</p>
+<script>
+  const byId = id => document.getElementById(id);
+  const state = byId("state");
+  const channel = new BroadcastChannel("stability");
+  if (location.search) {
+    channel.onmessage = event => { state.textContent = event.data; };
+    channel.postMessage(location.search.slice(1));
+  } else {
+    const unexpected = () => { byId("side").textContent = "Unexpected input"; };
+    let count = 0;
+    byId("once").onclick = () => { state.textContent = "Count " + ++count; };
+    byId("slide").onclick = event => {
+      if (event.currentTarget.getAnimations().some(a => a.playState === "running")) unexpected();
+      state.textContent = "Slide complete";
+    };
+    byId("under").onclick = () => { state.textContent = "Glass cleared"; };
+    byId("temporary").oninput = event => { state.textContent = "Edited " + event.target.value; };
+    byId("field").onfocus = unexpected;
+    byId("field").oninput = unexpected;
+    byId("field").onkeydown = unexpected;
+    byId("start").onpointermove = unexpected;
+    byId("start").onpointerdown = unexpected;
+    byId("replace").parentNode.onclick = unexpected;
+    channel.onmessage = ({ data }) => {
+      const target = byId(data);
+      if (data === "temporary") {
+        target.disabled = true;
+        setTimeout(() => { target.disabled = false; }, 350);
+      } else if (data === "slide") {
+        target.className = "moving";
+      } else {
+        const row = target.parentNode;
+        row.classList.add("covered");
+        setTimeout(() => {
+          if (data === "replace") {
+            target.replaceWith(target.cloneNode(true));
+            state.textContent = "Replaced with identical label";
+          }
+          row.classList.remove("covered");
+        }, 350);
+      }
+      channel.postMessage("Armed " + data);
+    };
+    state.textContent = "Stability ready";
+  }
+</script>

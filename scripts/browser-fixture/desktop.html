@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>Desktop bridge fixture</title>
+<h1>Desktop bridge ready</h1>
+<input aria-label="Bridge input">
+<button>Verify</button>
+<output>Waiting</output>
+<script>
+// A page cannot attest to its own selection for the native input guard.
+Object.defineProperty(document, "visibilityState", { get: () => "visible" });
+const field = document.querySelector("input");
+const result = document.querySelector("output");
+field.oninput = e => {
+  result.textContent = e.isTrusted && field.value === "CDP-Native" ? "Native input received" : "Editing";
+};
+document.querySelector("button").onclick = e => {
+  if (e.isTrusted && field.value === "CDP-Native") result.textContent = "Round trip complete";
+};
+</script>
+</html>

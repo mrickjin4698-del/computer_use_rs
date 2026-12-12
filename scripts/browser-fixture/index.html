@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser test</title>
+<style>
+  body { min-height: 200vh; font: 16px sans-serif; }
+  button, input { margin: 4px; padding: 6px; }
+  .cover { position: relative; display: inline-block; }
+  .cover::after { content: ""; position: absolute; inset: 0; background: gray; }
+</style>
+<body>
+  <h1>Browser test</h1>
+  <input id="field" aria-label="Search" value="seeded-input-value">
+  <button id="submit">Apply</button>
+  <button id="hover">Hover here</button>
+  <button id="wheel">Scroll here</button>
+  <br>
+  <input type="password" aria-label="Private password" value="password-canary">
+  <input type="file" aria-label="Private file">
+  <input autocomplete="one-time-code" aria-label="Private code" value="code-canary">
+  <button disabled>Disabled control</button>
+  <span class="cover"><button>Covered</button></span>
+  <button id="swap">Replaceable</button>
+  <button id="gesture">Gesture</button>
+  <p id="status">Waiting</p>
+  <script>
+    const statusLine = document.querySelector("#status");
+    const field = document.querySelector("#field");
+    let clicks = 0;
+    field.addEventListener("input", event => {
+      statusLine.textContent = event.isTrusted && field.value === "你好 café" ? "Typed correctly" : "Bad input";
+    });
+    document.querySelector("#submit").addEventListener("click", event => {
+      clicks++;
+      statusLine.textContent = event.isTrusted && field.value === "你好 café" ? "Applied " + clicks : "Bad click";
+    });
+    document.querySelector("#hover").addEventListener("pointerenter", event => {
+      statusLine.textContent = event.isTrusted ? "Trusted hover" : "Bad hover";
+    });
+    const gesture = document.querySelector("#gesture");
+    gesture.addEventListener("dblclick", event => {
+      if (event.isTrusted) statusLine.textContent = "Trusted double";
+    });
+    gesture.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      if (event.isTrusted) statusLine.textContent = "Trusted context";
+    });
+    gesture.addEventListener("click", event => {
+      if (event.detail === 2) {
+        setTimeout(() => document.querySelector("h1").textContent = "Async marker", 250);
+      }
+    });
+    let wheelEvent = false;
+    function confirmScroll() {
+      if (wheelEvent && window.scrollY > 0) statusLine.textContent = "Trusted scroll";
+    }
+    // Hit-test before asynchronous compositor scrolling moves the button.
+    document.querySelector("#wheel").addEventListener("wheel", event => {
+      wheelEvent = event.isTrusted && event.deltaY > 0;
+      confirmScroll();
+    }, { passive: false });
+    window.addEventListener("scroll", confirmScroll);
+    if (location.pathname === "/swap") {
+      // The test controls when the old element is detached. Keep its label,
+      // ID, markup and position identical so selector-based rebinding fails.
+      fetch("/wait").then(response => {
+        if (!response.ok) return;
+        const button = document.querySelector("#swap");
+        button.replaceWith(button.cloneNode(true));
+        statusLine.textContent = "Replaced";
+        return fetch("/done");
+      });
+    }
+    document.querySelector("h1").textContent = "Fixture ready";
+  </script>
+</body>
+</html>

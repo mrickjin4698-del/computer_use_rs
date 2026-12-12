@@ -31,6 +31,7 @@ server.
 | `alice-computer-use-sidecar-protocol` | Length-delimited JSON RPC protocol used by the sidecar |
 | `alice-computer-use-sidecar-client` | Host-side process and session client |
 | `alice-computer-use-broker` | Leases, policy, approvals, interference detection, audit, and exactly-once dispatch |
+| `alice-computer-browser` | Isolated Chromium process, CDP transport, tab and page references |
 | `alice-computer` | Long-lived native sidecar executable |
 | `alice-computer-mcp` | Local stdio MCP server exposing the brokered tools |
 
@@ -79,6 +80,9 @@ cargo build --workspace
 cargo test --workspace
 ```
 
+The `capture_stdio` integration test uses a simulated sidecar and sends no input
+to desktop applications.
+
 The repository's interactive acceptance fixtures are examples and are not built
 by the normal test command; run a specific fixture with
 `cargo run --features interactive-e2e --example ...` on its supported desktop
@@ -92,6 +96,278 @@ cargo build --release -p alice-computer -p alice-computer-mcp
 
 The binaries will be written to `target/release/`.
 
+## Python and TypeScript clients
+
+The [Python 3.9+](sdk/python/README.md) and [Node.js 20+](sdk/typescript/README.md)
+clients each keep one local MCP process alive with no third-party runtime
+dependencies. Build the release binaries first. From the repository root,
+run `python3 -m pip install ./sdk/python` to try this read-only example.
+
+```python
+from alice_computer import Computer
+
+with Computer() as computer:
+    view = computer.observe(display_metadata=True)
+    print(len(view.data["windows"]), len(view.data["display"]))
+```
+
+For TypeScript run `npm --prefix sdk/typescript ci --ignore-scripts` followed by
+`npm --prefix sdk/typescript run build`. Both clients expose `data`, `png` and
+`capture_id`. A transport timeout closes the session. Recheck the UI before
+deciding how to proceed after a lost action response.
+
+With Node development dependencies installed, `python3 scripts/test-sdks.py`
+tests both clients against the real adapter and a simulated sidecar. On an
+unlocked, idle macOS desktop with Swift, Accessibility and Input Monitoring,
+the opt-in `python3 scripts/test-macos-ax.py` opens two same-title test windows.
+It invokes the right-hand test button, checks both windows, the foreground app
+and the cursor, then closes the fixture. It takes no screenshots.
+
+## Native browser control
+
+Following [Cua Driver's browser workflow](https://cua.ai/docs/cua-driver/guides/browsers),
+the Rust driver uses the Chrome DevTools Protocol (CDP) independently of
+the desktop sidecar, screen recording and system input. Each MCP connection
+can bind one instance at a time. The default is a new disposable headless browser.
+The optional desktop bridge requires a visible isolated window and the native sidecar.
+
+For browser-only use, run `cargo build --locked --release -p alice-computer-mcp`.
+The adapter checks standard install locations for Chrome, Edge, Chromium and
+Brave. Alternatively set `ALICE_COMPUTER_BROWSER_PATH` to the absolute path
+of a trusted executable before starting the client. On macOS use the binary
+inside `.app/Contents/MacOS/`. Tools cannot specify a profile directory,
+debugging endpoint or process arguments.
+
+With the Python SDK installed, this example opens a public example page and
+looks for a link.
+
+```python
+from alice_computer import Computer
+
+with Computer() as computer:
+    ready = computer.browser_prepare(allow_launch=True).data
+    page = {"target_id": ready["target_id"], "tab_id": ready["tab_id"]}
+    try:
+        computer.browser_navigate(**page, url="https://example.org/")
+        view = computer.get_browser_state(**page, query="link", wait_ms=2000)
+        print(view.data["snapshot"]["outline"])
+    finally:
+        computer.browser_close(target_id=ready["target_id"])
+```
+
+| MCP tool | Usage |
+| --- | --- |
+| `browser_prepare` | Choose a profile mode to obtain a `target_id`, initial `tab_id`, tab list and `lifecycle`. |
+| `browser_reconnect` | Supply the original `target_id` to reconnect to the running instance and get new target and tab IDs. |
+| `browser_events` | Start, read or stop a subscription for one or all tabs. HTTP(S) metadata is optional. |
+| `browser_desktop` | Use `inspect` to locate the native window of a visible isolated browser or `activate` to select a tab. |
+| `get_browser_state` | Pass only `target_id` to list tabs. Add `tab_id` for the outline, action `refs`, read-only `content_refs` and traversal `coverage`. Set `include_screenshot=true` for a PNG of the full tab viewport. |
+| `browser_navigate` | Navigate one tab to an HTTP(S) URL without embedded credentials. Prior references expire. |
+| `browser_click`, `browser_type` | Use a target, tab and current `ref`. For typing supply `text` and optionally `replace=true`. The default `mode=insert_text` supports Unicode. Select `mode=keystrokes` for 1–256 printable ASCII characters. |
+| `browser_press_key` | Focus a `press_key` ref and send a single `key`. Supports Enter, Tab, Shift+Tab, Escape, Backspace, Delete, the four arrow keys, Home, End and Space. |
+| `browser_pointer` | Set `kind` to `hover`, `right_click`, `double_click`, `scroll` or `drag`. Scroll deltas are CSS pixels and at least one must be nonzero. Document refs support scrolling only. |
+| `browser_dialog` | Use `action=inspect` with the target and tab to get `dialog` or null. For `accept` or `dismiss`, pass the exact `dialog_id`. Only accepting a prompt permits `prompt_text` (up to 4096 UTF-8 bytes). |
+| `browser_set_input_files` | Pass `files` and a ref supporting `upload`. The page can read the files immediately. Returns `file_count`. |
+| `browser_download` | Pass `destination_root` and a ref supporting `download`. Returns the generated filename `download_id` and byte count `bytes`. |
+| `browser_tab`, `browser_close` | Use `action=new` to create a blank tab or `action=close` with `tab_id` to close one. Use `browser_close` to end the binding. |
+
+### Browser reuse
+
+The host sets grants via environment variables before starting MCP.
+
+| `browser_prepare` profile | `allow_launch` | On close or disconnect |
+| --- | --- | --- |
+| Omitted or `{"mode":"isolated_new"}` | `true` | Exit the process and remove the temporary profile |
+| `{"mode":"isolated_named","name":"research"}` | `true` | Exit the process and retain the named profile for reuse |
+| `{"mode":"existing"}` | `false` | Detach and leave the host's browser running |
+
+Named profiles require `ALICE_COMPUTER_BROWSER_PROFILE_ROOT` to point to
+an existing, private absolute directory. On Unix it must belong to the
+current user with no group or other permissions, for example mode `0700`.
+On Windows provision a private ACL. Use 1–48 ASCII letters, digits, hyphens
+or underscores starting with a letter or digit. A lock prevents concurrent
+launches of the same name. Cookies and site storage can persist, subject to
+site expiration. Refresh all IDs and refs on reconnect.
+
+For an existing instance, the host supplies `ALICE_COMPUTER_BROWSER_WS_ENDPOINT`
+in the form `ws://127.0.0.1:<port>/devtools/browser/<uuid>` for an explicitly
+authorized, dedicated browser. The driver does not search for profiles or
+enable debugging. The grant covers the instance's tabs. Select the intended
+tab from `tabs` before operating. The initial `tab_id` need not be foreground.
+
+If the CDP connection drops while MCP stays connected, use `browser_reconnect`
+with the old `target_id`. The driver contacts the original endpoint only.
+It never relaunches the browser or replays input. On success, all old IDs,
+refs and cursors expire. Select the intended tab from the new list and check
+the page for possible effects of an interrupted operation. Resolve any open
+dialog before reconnecting. If the browser exits, its endpoint changes or
+the MCP process ends, start a new session.
+
+### Tab events and HTTP requests
+
+Start one subscription per isolated browser. Pass `tab_id` to monitor one page
+or omit it to include new tabs. The default stream reports `tab_opened`,
+`tab_changed` (URL or title) and `tab_closed`. With `network=true`, group
+`request`, `response`, `finished` and `failed` by `request_id`. An HTTP 404
+can finish successfully at the transport layer. Inspect `status` as well.
+
+Inside the active session above, monitor a navigation and drain the current queue.
+
+```python
+target = page["target_id"]
+stream = computer.browser_events(target_id=target, action="start", network=True).data
+try:
+    computer.browser_navigate(**page, url="https://example.org/")
+    after = stream["next_after"]
+    while True:
+        batch = computer.browser_events(target_id=target, action="read", after=after, wait_ms=1000).data
+        if batch["dropped"] or batch["tabs_truncated"] or batch["network_partial"]:
+            print("Incomplete event history")
+        for event in batch["events"]:
+            print(event["tab_id"], event["kind"], event.get("request_id"), event.get("status"))
+        after = batch["next_after"]
+        if not batch["has_more"]:
+            break
+finally:
+    computer.browser_events(target_id=target, action="stop")
+```
+
+- The latest 512 events are repeatable. Read 1–256 records with `limit`
+  (default 64). Pass `after=next_after` on the next read. A stale cursor
+  reports the number of missed events in `dropped`. Stop or reconnect clears the stream.
+- `wait_ms` defaults to 0 and allows up to 10000. A long poll occupies the MCP
+  connection. Check `timed_out`. An empty queue does not establish network idle.
+- The network stream exposes origins, methods and resource types. Where available
+  it includes `status`, `from_disk_cache`, `duration_ms` and `encoded_bytes`.
+  Paths, query strings, headers and bodies are excluded. Early traffic in a
+  newly opened tab can precede attachment. Check `tabs_truncated` and
+  `network_partial` for known gaps. External instances cannot subscribe.
+
+### Using a browser window with the native desktop
+
+Build both binaries and set `ALICE_COMPUTER_BROWSER_DESKTOP=1` in the host
+before starting MCP. Pass `headless=False` to `browser_prepare(allow_launch=True)`
+for a visible isolated window. The default remains headless. Omit `headless`
+when attaching to an existing instance, which has no desktop bridge.
+
+1. Call `browser_desktop(**page, action="inspect")` to locate the native window.
+   Explicit `activate` selects a tab and may change the foreground. Check
+   `tab_visible` and `active` separately.
+2. Supply `window_id`, `browser_target_id` and `browser_tab_id` together to
+   `computer_use`. Each input checks the process, window and tab. Global
+   desktop shortcuts are refused. Use desktop screenshot pixels for pointer
+   actions and keep all waypoints inside the window. Native permissions,
+   the desktop lease and execution mode still apply.
+3. After activation or a native action, call `get_browser_state` for fresh refs
+   and verify the effect. Inspect again if the window is ambiguous or the tab
+   becomes hidden. Never replay an interrupted action automatically.
+
+See the [Python](sdk/python/README.md#use-native-input-in-a-visible-browser)
+and [TypeScript](sdk/typescript/README.md) examples. On an idle interactive
+desktop, `python3 scripts/test-browser.py --desktop` opens an isolated test
+window, switches tabs and sends test text. macOS requires Accessibility access.
+
+### File transfers
+
+The two isolated modes support separate host grants. File tools are disabled
+when attached to an external instance.
+
+- `ALICE_COMPUTER_BROWSER_UPLOAD_ROOT` grants access to files that can be shared with a page. Supply 1–32 absolute paths to regular files. Multiple selections require a `multiple` input. The browser session can stage up to 128 files and 64 MiB in total. Review the site and the selected content first.
+- `ALICE_COMPUTER_BROWSER_DOWNLOAD_ROOT` grants an existing directory. Use its absolute path or an existing subdirectory for `destination_root`. The driver accepts main-document, same-origin `a[download]` links up to 32 MiB per file. A mismatched final URL prevents delivery. Use `download_id` to locate the result. The driver ignores suggested filenames and never overwrites an existing destination.
+
+Give uploads, downloads and profiles separate private directories. See the
+[Python examples](sdk/python/README.md) and [TypeScript examples](sdk/typescript/README.md).
+
+### Snapshots and actions
+
+Choose a unique control with the intended action in `actions`. Refresh
+references after each snapshot or input attempt on that tab. The driver
+rejects replaced, obscured and cross-tab targets. For an offscreen control,
+scroll using the `document` ref from an unfiltered snapshot, then read again.
+Check the page after `effect=dispatched` to verify the result. Avoid automatic
+replay following a timeout.
+
+Click, type, key and pointer actions wait up to 1000 ms by default for three
+matching samples at least 20 ms apart. The driver checks identity, actionability,
+bounds and hit points, including both endpoints of a drag. Use `wait_ms=0`
+for immediate checks or choose a budget up to 10000. An in-flight protocol
+call has its own timeout. Inspect `wait.attempts`, `wait.elapsed_ms` and
+`wait.stable` on success. A replaced control requires a fresh ref.
+
+Keystrokes use a US layout. The driver checks focus between keydown and
+character insertion, respects `preventDefault()` and stops the sequence if
+focus moves. Inspect the page for partial input before continuing.
+
+For a mouse drag, supply distinct `ref` and `destination_ref` values from the
+same snapshot and frame. The driver checks both points before pressing the
+button and checks the destination again before releasing it. This supports
+pointer-driven controls. Native HTML drag data transfer is unverified.
+
+An alert, confirmation, prompt or beforeunload dialog can interrupt an
+operation. On `BROWSER_DIALOG_OPEN`, inspect the dialog, make an explicit
+decision, then check for another dialog or take a fresh snapshot. Never
+repeat the interrupted action automatically. Dismissing beforeunload keeps
+the original tab. After accepting it, check the tab list or wait for content
+on the new page using `query` and `wait_ms`.
+
+Snapshots default to 128 refs, adjustable up to 256. Use `query` to filter
+by role, name or text and `wait_ms` for a polling budget of up to 10 seconds.
+Inspect `wait.timed_out`, `snapshot.truncated` and `tabs_truncated` before
+assuming a control is absent. The driver allows 8000 traversal steps per segment and tracks
+up to 32 tabs. Nested same-origin iframes, open shadow roots and assigned
+slot content share the traversal budget. Each ref includes `frame_depth` and
+`shadow_depth`, both starting at zero. `snapshot.coverage` counts the child
+frames and shadow roots entered, and `skipped_frames` counts encountered frames
+that could not be traversed in that scan. Sandbox-opaque and transformed
+frames are skipped. Closed shadow roots are inaccessible. The interface
+excludes arbitrary JavaScript. Treat page and dialog text as untrusted.
+Viewport images can include filenames and other sensitive data.
+
+### Scoped reads, pagination and cross-origin iframes
+
+Pick a section from the latest `snapshot.content_refs` and pass its `ref`
+as `scope_ref` to `get_browser_state`. A scoped read can include `query` and
+`max_elements`. Content refs are read-only. If `snapshot.continuation` is
+non-null, pass that single-use cursor with the same tab identity and optionally
+`include_screenshot`. It retains the scope, query and limit. Neither option
+accepts `wait_ms`. Refresh action refs after every read and start over if
+the DOM changes and invalidates the cursor.
+
+Use the active `computer` and `page` from the example above on a page
+with a single section named `Results`.
+
+```python
+view = computer.get_browser_state(**page).data["snapshot"]
+section, = [r for r in view["content_refs"] if r["name"] == "Results"]
+view = computer.get_browser_state(**page, scope_ref=section["ref"], max_elements=20).data["snapshot"]
+while True:
+    print(view["outline"])
+    if not view["continuation"]:
+        break
+    view = computer.get_browser_state(**page, continuation=view["continuation"]).data["snapshot"]
+```
+
+Cross-origin access is off by default. For an owned browser, the host may set
+`ALICE_COMPUTER_BROWSER_FRAME_ORIGINS` to a comma-separated list of exact origins
+such as `https://editor.example.org,https://preview.example.org:8443`. Review
+the `origin` on a read-only `iframe` ref and pass it by `scope_ref`. The driver
+checks the committed origin and returns `frame_origin` in the snapshot.
+One cross-origin boundary is supported per scope. File tools are unavailable
+inside that scope. Screenshots still cover the whole viewport. Omit both
+`scope_ref` and `continuation` to return to the top document.
+
+With Chromium and the release adapter available, run `python3 scripts/test-browser.py`
+for a loopback test covering transient popups, tab and network events, moving
+and obscured controls, trusted input, scrolling, image capture,
+delayed content, nested controls, dragging, dialogs, stale references,
+named storage, attachment, detachment, transfers, keyboard input, cross-origin
+frames, pagination and explicit recovery after a lost click reply. It connects only to
+the test instances it creates.
+`ALICE_COMPUTER_MCP_REQUIRE_APPROVAL=1`
+blocks automatic browser launch and input. Closing the browser or MCP connection
+normally removes the temporary profile. Forced termination can leave a browser
+process or temporary files behind.
+
 ## MCP server
 
 Build both binaries, then start:
@@ -102,10 +378,13 @@ target/release/alice-computer-mcp --sidecar target/release/alice-computer
 
 The MCP server communicates over stdio. Keep stdout reserved for protocol frames;
 diagnostics are written to stderr.
+Requests are limited to 4 MiB per line. Put tool arguments in `params.arguments`.
+Unknown argument keys are rejected. Upgrade both binaries together for
+`display.topology` support.
 
 The MCP adapter and sidecar start the native desktop runtime lazily. A missing
-display or temporarily unavailable macOS permission is returned as a structured
-health error and can be retried without restarting the MCP stdio process. A
+display returns a structured health error and can be retried without restarting
+the MCP stdio process. Capture and input permissions are checked separately. A
 wait-only `computer_use` batch does not start a desktop session or enumerate
 windows.
 
@@ -117,17 +396,89 @@ The default is automatic: pointer batches and explicit `screenshot` actions
 return an image, while keyboard/text-only batches stay compact. Set
 `include_screenshot=true` or `false` to force the behavior.
 
-The batch executor keeps two target scopes: pointer/pixel actions stay bound to
-the exact window represented by the current screenshot, while ordinary keyboard
-and text input is bound to the observed application's process instead of a
-stale top-level window. On macOS, `execution_mode` defaults to
-`background_preferred`: AX actions and PID-directed input leave the real pointer
-and desktop focus alone. Pointer actions are represented by a session-scoped
-virtual cursor in returned screenshots; controls without a reliable background
-route automatically fall back to foreground takeover. Set `execution_mode` to
-`takeover_only` for compatibility. Desktop shortcuts such as `⌘Tab` and
-`⌘Space` remain on the global input path; after them, the foreground application,
-capability profile, and coordinate frame are refreshed before subsequent actions.
+### Find an element or wait for it
+
+`computer_observe` lists windows by default. Pass `{"display_metadata":true}`
+to add `display` and `display_topology` without capturing pixels. Use a current
+window ID to search the bounded accessibility tree.
+
+```json
+{"window_id":"<window_id>","semantic":true,"compact":true,"query":{"text":"Save","actionable_only":true},"wait_ms":1500}
+```
+
+- All query conditions must match. `role` is the exact platform role, such as
+  `AXButton` on macOS. `text` matches a substring of the name, text summary or
+  value summary. Both ignore case. `actionable_only` requires an enabled,
+  onscreen element with focus support or a semantic action.
+- By default the adapter reads once. With `wait_ms` (0–10000) it polls at
+  roughly 100 ms intervals until a match or timeout. A native call in progress
+  can outlast the budget. Inspect `query.matched_count`, `query.scanned_count`,
+  `query.timed_out` and `truncated`. A truncated tree may omit the target.
+- `compact` omits null element fields, child lists and false capability flags,
+  retaining state, bounds and parent references. A filtered list may omit
+  parents. Pass `semantic.elements[i].id` as `element_id`. Only use IDs from
+  the latest generation. `computer_validate` checks ownership when supplied
+  with both `window_id` and `element_id`.
+
+### Act on an observed image
+
+The workflow follows [Cua Driver's observation and targeting model](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works)
+using Alice's own MCP tools and broker. Call `computer_observe` with `{}` to list
+windows. Use a current window ID in a second `computer_observe` call.
+
+```json
+{"window_id":"<window_id>","semantic":true,"include_screenshot":true}
+```
+
+This returns the scoped accessibility tree and a PNG of the **entire primary
+display**. The reads are sequential, so the UI can change between them. Other
+windows may be visible. Omit `include_screenshot` for tree-only observation.
+Use `screenshot_metadata=true` alone to capture frame geometry without encoding a PNG.
+
+Prefer `computer_execute` with an observed `element_id`. For a visual target, pass
+`structuredContent.screenshot.capture_id` to `computer_use`. This macOS example
+moves the virtual cursor. Use the actual capture reference and image coordinates.
+
+```json
+{"capture_id":"<capture_id>","execution_mode":"background_only","actions":[{"type":"move","x":120,"y":80}]}
+```
+
+- A `capture_id` binds one pointer action to the latest returned image and its
+  `capture_window_id`. It expires 60 seconds after capture starts. Intervening
+  input invalidates it. Window or foreground changes, frame eviction, display
+  changes, restarts and user interference can block dispatch. Observe again
+  after `STALE_CAPTURE`. Content inside a window can still change independently.
+- For another display, use `computer_screenshot` with `screen_id` and read
+  `structuredContent.metadata.capture_id`. The action uses that display's
+  original frame and the follow-up PNG stays on the same display. An image
+  without a target has no capture reference. Omitting `capture_id` retains the
+  fresh primary-display capture path. Keep `frame_id` for diagnostics.
+- Batches validate action arguments and coordinates before dispatch. A batch
+  has no rollback. On failure, inspect `structuredContent.actions` for progress,
+  including when the final PNG failed. A `performed` event was dispatched.
+  If `verified=false` or the outcome is unknown, observe before repeating it.
+
+### Delivery and approvals
+
+| `execution_mode` | Behavior |
+| --- | --- |
+| `background_preferred` (default) | macOS prefers AX, PID delivery and a virtual cursor. A definitively unsupported route can fall back to the foreground. |
+| `background_only` | Prevents driver activation, global input and real-pointer takeover on macOS. Unsupported actions such as desktop shortcuts and drags return `BACKGROUND_UNAVAILABLE`. Windows rejects input in this mode. |
+| `takeover_only` | Uses the legacy foreground path. |
+
+On macOS ordinary keyboard and text actions follow the observed process.
+Pointer actions bind to a window. When global delivery is allowed, desktop
+shortcuts such as `⌘Tab` and `⌘Space` can rebind subsequent actions to another
+foreground app. The app itself can still open a dialog or change focus.
+Permission failures, stale coordinates and uncertain background delivery
+do not trigger automatic foreground replay.
+The macOS backend rejects ambiguous window matches and replaced controls.
+An AX write timeout invalidates the old references. Observe again to check
+the outcome.
+
+`computer_health` reports input monitor availability, the approval profile and
+platform support for strict background delivery. macOS requests Accessibility
+and Screen Recording when the corresponding capability is first used.
 
 On macOS, display-mode pixel dimensions are used for `DisplayPhysical` scaling,
 while each captured frame reports its actual image backing scale. This keeps
@@ -138,7 +489,8 @@ Each `computer_use` call is limited to 64 actions. In stdio MCP mode both
 `computer_use` and `computer_execute` default to an Autonomous broker profile
 because stdio cannot service an approval-resume UI. Set
 `ALICE_COMPUTER_MCP_REQUIRE_APPROVAL=1` to restore the Conservative approval
-profile. Foreground, frame freshness, target security, desktop leases, and
+profile at startup. A request that needs approval stops at `APPROVAL_REQUIRED`.
+Foreground, frame freshness, target security, desktop leases, and
 user-interference checks remain active in either mode. Only connect this MCP
 server to a trusted local agent, and keep human confirmation in the agent layer
 for login, payment, deletion, and other consequential actions.
@@ -164,8 +516,9 @@ See [SECURITY.md](SECURITY.md) before integrating the project.
 ## Repository origin
 
 This repository is extracted from Project Alice's independently implemented
-computer-use subsystem. It contains no OpenAI, Anthropic, browser-driver, or Tauri
-source code. Third-party Rust dependencies remain governed by their own licenses.
+computer-use subsystem. The browser driver is implemented in this repository.
+It contains no OpenAI, Anthropic or Tauri source code. Third-party Rust
+dependencies remain governed by their own licenses.
 
 ## License
 

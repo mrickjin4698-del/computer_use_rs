@@ -6,6 +6,8 @@
 //! caller outside this crate receives a spawnable sidecar client.
 
 mod boundary;
+#[cfg(feature = "browser")]
+pub mod browser;
 mod input_activity;
 mod policy;
 mod telemetry;
@@ -122,9 +124,29 @@ pub struct BrokerExecutionBatchContext {
     target: Option<WindowId>,
     target_window: Option<Window>,
     capability_profile: Option<ApplicationCapabilityProfile>,
+    observation_baseline: Option<ObservationBaseline>,
 }
 
+/// Opaque monitor counters from before a capture. No input contents are stored.
+#[derive(Clone, Copy, Debug)]
+pub struct ObservationBaseline(InputActivitySnapshot);
+
 impl BrokerExecutionBatchContext {
+    /// Include interference between a visual observation and the action in
+    /// the same preflight that guards dispatch.
+    pub fn bind_observation(&mut self, baseline: ObservationBaseline) {
+        self.observation_baseline = Some(baseline);
+    }
+
+    pub fn foreground_window_id(&self) -> Option<WindowId> {
+        foreground_window(&self.windows)
+    }
+
+    /// Snapshot used for the batch's identity and geometry preflight.
+    pub fn target_window(&self) -> Option<&Window> {
+        self.target_window.as_ref()
+    }
+
     pub fn target_window_id(&self) -> Option<WindowId> {
         self.target.clone()
     }
@@ -532,6 +554,23 @@ struct ComputerInteractionLease {
     baseline: InputActivitySnapshot,
     last_alice_input_sequence: u64,
     last_hardware_input_sequence: u64,
+}
+
+impl ComputerInteractionLease {
+    fn include_observation(&mut self, baseline: ObservationBaseline) -> Result<(), BrokerError> {
+        if !baseline.0.monitor_available {
+            return Err(BrokerError::UserActivityUnknown(
+                "input monitor was unavailable when the frame was captured".into(),
+            ));
+        }
+        // Never weaken an older held-gesture baseline.
+        if baseline.0.total_sequence <= self.baseline.total_sequence {
+            self.baseline = baseline.0;
+            self.last_alice_input_sequence = self.baseline.alice_injected_sequence;
+            self.last_hardware_input_sequence = self.baseline.hardware_sequence;
+        }
+        Ok(())
+    }
 }
 
 /// Host-owned, short-lived admission guard for one desktop write action.
@@ -1011,6 +1050,10 @@ impl ComputerExecutionBroker {
         self.interaction.monitor_available()
     }
 
+    pub fn observation_baseline(&self) -> ObservationBaseline {
+        ObservationBaseline(self.interaction.monitor.snapshot())
+    }
+
     pub fn install_event_sink(&self, sink: Arc<dyn ComputerEventSink>) {
         *self
             .event_sink
@@ -1269,6 +1312,7 @@ impl ComputerExecutionBroker {
             target,
             target_window,
             capability_profile,
+            observation_baseline: None,
         })
     }
 
@@ -1316,6 +1360,13 @@ impl ComputerExecutionBroker {
             .then(|| context.target.clone())
             .flatten();
         self.execute_with_policy_bound(request, &policy, forced_target, Some(context))
+    }
+
+    pub fn display_topology(
+        &self,
+        reference: &BrokerSessionRef,
+    ) -> Result<alice_computer_use_core::DisplayTopology, BrokerError> {
+        self.with_session(reference, |session| session.display_topology())
     }
 
     pub fn observe(
@@ -1565,17 +1616,16 @@ impl ComputerExecutionBroker {
                 self.approval_context_error(&context, &format!("semantic target is stale: {error}"))
             })?;
         }
-        if let Some(expected_topology) = context.topology_generation {
-            let fresh_observation = session.observe().map_err(BrokerError::from)?;
-            if fresh_observation
-                .display_topology
-                .as_ref()
-                .map(|topology| topology.topology_generation)
-                != Some(expected_topology)
-            {
-                return Err(self
-                    .approval_context_error(&context, "display topology changed during approval"));
-            }
+        let expected_topology = context.topology_generation.ok_or_else(|| {
+            self.approval_context_error(
+                &context,
+                "display topology was unavailable before approval",
+            )
+        })?;
+        if session.display_topology()?.topology_generation != expected_topology {
+            return Err(
+                self.approval_context_error(&context, "display topology changed during approval")
+            );
         }
 
         match foreground_transition(&context, actual_window, &target.id) {
@@ -1588,7 +1638,11 @@ impl ComputerExecutionBroker {
                         ForegroundTransition::ExpectedHostTransition.as_str()
                     )),
                 );
-                self.restore_approved_target_focus(&session, &context)?;
+                if context.request.execution_mode
+                    != alice_computer_use_core::ComputerExecutionMode::BackgroundOnly
+                {
+                    self.restore_approved_target_focus(&session, &context)?;
+                }
             }
             ForegroundTransition::ExpectedAgentTransition => {
                 self.emit_approval_event(
@@ -1746,13 +1800,26 @@ impl ComputerExecutionBroker {
             }
         };
         interaction_lease.target_application = request.execution.target_application().cloned();
+        if let Some(baseline) = batch_context.and_then(|context| context.observation_baseline) {
+            interaction_lease.include_observation(baseline)?;
+        }
         let windows = match batch_context {
             Some(context) => context.windows.clone(),
             None => session.window_list().map_err(BrokerError::from)?,
         };
-        let mut target = request_target_window(&request.execution)
-            .or_else(|| requested_interaction_target(&request.execution))
-            .or(forced_target);
+        // Policy and approval must apply to the element's actual window.
+        // For a semantic action the foreground may belong to another app.
+        let mut target = if let Some(element_id) = request.execution.semantic_element_id() {
+            let owner = session.resolve_element_window(element_id)?;
+            if batch_context.is_some_and(|context| context.target.as_ref() != Some(&owner)) {
+                return Err(BrokerError::InvalidRequest(
+                    "semantic element does not belong to the prepared target".into(),
+                ));
+            }
+            Some(owner)
+        } else {
+            requested_interaction_target(&request.execution).or(forced_target)
+        };
         if target.is_none()
             && !is_focus_window(&request.execution)
             && !is_unscoped_keyboard_input(&request.execution)
@@ -1926,54 +1993,56 @@ impl ComputerExecutionBroker {
                 return Err(error);
             }
         };
-        if let Some(context) = batch_context {
-            if let Some(expected) = context.target_window.as_ref() {
-                // A global keyboard action deliberately follows the current
-                // foreground surface. Transient menus/popovers may disappear
-                // while the event is in flight, so the batch's initial window
-                // identity must not be treated as a stale target for this
-                // unscoped path. Foreground and interaction checks still run.
-                if !is_unscoped_keyboard_input(&request.execution) {
-                    let identity_ok =
-                        if let Some(application) = request.execution.target_application() {
-                            final_windows.iter().any(|window| {
-                                (background_route_allowed(&request.execution) || window.active)
-                                    && application.process_id.is_some_and(|process_id| {
-                                        window.process_id == Some(process_id)
-                                    })
-                            })
-                        } else {
-                            final_windows
-                                .iter()
-                                .find(|window| window.id == expected.id)
-                                .is_some_and(|actual| {
-                                    same_batch_target_identity(expected, actual, &request.execution)
-                                })
-                        };
-                    if !identity_ok {
-                        let error = BrokerError::InvalidRequest(
-                            "target window identity or bounds changed during the prepared batch"
-                                .into(),
-                        );
-                        self.state
-                            .write()
-                            .expect("computer broker poisoned")
-                            .dispatched
-                            .remove(&dispatch_key);
-                        self.cleanup_after_interaction_conflict(
-                            &session,
-                            &request.session.computer_session_id,
-                            &error,
-                        );
-                        self.emit_event(self.event_for_error(
-                            ComputerEventKind::ActionBlocked,
-                            &request,
-                            Some(error.to_string()),
-                            Some(action_kind.clone()),
-                        ));
-                        self.audit_error(&request, &action_kind, started.elapsed(), &error);
-                        return Err(error);
-                    }
+        if let Some(expected) = target_window {
+            // A global keyboard action deliberately follows the current
+            // foreground surface. Transient menus/popovers may disappear
+            // while the event is in flight, so the batch's initial window
+            // identity must not be treated as a stale target for this
+            // unscoped path. Foreground and interaction checks still run.
+            if !is_unscoped_keyboard_input(&request.execution) {
+                let identity_ok = if let Some(application) = request.execution.target_application()
+                {
+                    final_windows.iter().any(|window| {
+                        (background_route_allowed(&request.execution) || window.active)
+                            && application
+                                .process_id
+                                .is_some_and(|process_id| window.process_id == Some(process_id))
+                    })
+                } else {
+                    final_windows
+                        .iter()
+                        .find(|window| window.id == expected.id)
+                        .is_some_and(|actual| {
+                            same_batch_target_identity(expected, actual, &request.execution)
+                        })
+                };
+                let capture_foreground_changed = batch_context.is_some_and(|context| {
+                    context.observation_baseline.is_some()
+                        && context.foreground_window_id() != foreground_window(&final_windows)
+                });
+                if !identity_ok || capture_foreground_changed {
+                    let error = BrokerError::InvalidRequest(
+                        "target identity, bounds or capture foreground changed before dispatch"
+                            .into(),
+                    );
+                    self.state
+                        .write()
+                        .expect("computer broker poisoned")
+                        .dispatched
+                        .remove(&dispatch_key);
+                    self.cleanup_after_interaction_conflict(
+                        &session,
+                        &request.session.computer_session_id,
+                        &error,
+                    );
+                    self.emit_event(self.event_for_error(
+                        ComputerEventKind::ActionBlocked,
+                        &request,
+                        Some(error.to_string()),
+                        Some(action_kind.clone()),
+                    ));
+                    self.audit_error(&request, &action_kind, started.elapsed(), &error);
+                    return Err(error);
                 }
             }
         }
@@ -2115,11 +2184,12 @@ impl ComputerExecutionBroker {
         risk: ComputerRiskLevel,
         session: &ComputerHostSession,
     ) {
-        let topology_generation = session.observe().ok().and_then(|observation| {
-            observation
-                .display_topology
-                .map(|topology| topology.topology_generation)
-        });
+        // Capturing a display here would request screen recording before
+        // approval, and could evict the very frame under consideration.
+        let topology_generation = session
+            .display_topology()
+            .ok()
+            .map(|t| t.topology_generation);
         let context = ApprovalReturnContext {
             session: request.session.clone(),
             request: request.execution.clone(),
@@ -2544,18 +2614,14 @@ fn requested_interaction_target(request: &ComputerExecutionRequest) -> Option<Wi
 
 fn is_global_desktop_shortcut(request: &ComputerExecutionRequest) -> bool {
     let ComputerExecutionIntent::Pixel {
-        action: ComputerAction::Hotkey {
-            keys, target: None, ..
-        },
+        action: action @ ComputerAction::Hotkey { target: None, .. },
         target_window_id: None,
         target_application: None,
     } = &request.intent
     else {
         return false;
     };
-    let has = |names: &[&str]| keys.iter().any(|key| names.contains(&key.as_str()));
-    (has(&["meta", "cmd", "command"]) && has(&["tab", "space", "w", "q"]))
-        || (has(&["alt", "option"]) && has(&["tab"]))
+    action.is_desktop_shortcut()
 }
 
 fn is_unscoped_keyboard_input(request: &ComputerExecutionRequest) -> bool {
@@ -2800,6 +2866,35 @@ mod tests {
         let guard = ComputerInteractionGuard::new(Arc::new(InputActivityMonitor::for_test(true)));
         guard.observe();
         assert_eq!(guard.state(), InteractionState::NoConflict);
+    }
+
+    #[test]
+    fn capture_baseline_covers_input_before_the_dispatch_lease() {
+        let monitor = Arc::new(InputActivityMonitor::for_test(true));
+        let guard = ComputerInteractionGuard::new(Arc::clone(&monitor));
+        let captured = super::ObservationBaseline(monitor.snapshot());
+        monitor.record_for_test(InputSource::Hardware, InputEventKind::MouseButton);
+        let session = session();
+        let mut lease = guard
+            .begin_lease(
+                &desktop_lease(&session),
+                &session,
+                InteractionActionClass::Click,
+                None,
+            )
+            .unwrap();
+        assert!(guard.check_activity(&lease, false).is_ok());
+        lease.include_observation(captured).unwrap();
+        assert!(matches!(
+            guard.check_activity(&lease, false),
+            Err(BrokerError::UserTakeover)
+        ));
+        let unavailable =
+            super::ObservationBaseline(InputActivityMonitor::for_test(false).snapshot());
+        assert!(matches!(
+            lease.include_observation(unavailable),
+            Err(BrokerError::UserActivityUnknown(_))
+        ));
     }
 
     #[test]

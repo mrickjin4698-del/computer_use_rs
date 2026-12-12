@@ -5,6 +5,7 @@ members = [
     "alice-computer-use-sidecar-protocol",
     "alice-computer-use-sidecar-client",
     "alice-computer-use-broker",
+    "alice-computer-browser",
     "alice-computer",
     "alice-computer-mcp",
 ]

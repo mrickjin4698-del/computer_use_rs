@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Event title private-canary</title>
+<link rel="icon" href="data:,">
+<main>
+  <p id="state">Events ready</p>
+  <button id="send">Send requests</button>
+  <button id="popup">Brief popup</button>
+  <button id="change">Delayed change</button>
+</main>
+<script>
+  const state = document.querySelector("#state");
+  document.querySelector("#send").onclick = async () => {
+    const first = await fetch("/private-canary?query=private-canary", {
+      headers: {"X-Test": "private-canary"}
+    });
+    await first.text();
+    const second = await fetch("/events", {
+      method: "POST", body: "private-canary"
+    });
+    await second.text();
+    try {
+      await fetch("/child-redirect", {redirect: "error"});
+    } catch {
+      if (first.status === 404 && second.status === 501) state.textContent = "Requests done";
+    }
+  };
+  document.querySelector("#popup").onclick = () => {
+    const child = window.open("about:blank");
+    if (child) {
+      child.close();
+      state.textContent = "Popup closed";
+    }
+  };
+  document.querySelector("#change").onclick = () => {
+    setTimeout(() => document.title = "Changed private-canary", 200);
+  };
+</script>

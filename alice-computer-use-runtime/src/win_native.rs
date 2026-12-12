@@ -3610,6 +3610,13 @@ impl ComputerBackend for WinNativeBackend {
         session: &ComputerSessionId,
         request: &ComputerExecutionRequest,
     ) -> Result<ComputerExecutionResult, ComputerError> {
+        if request.execution_mode == alice_computer_use_core::ComputerExecutionMode::BackgroundOnly
+        {
+            return Err(ComputerError::Unsupported {
+                capability: "background_only".into(),
+                detail: "Windows input requires a foreground target".into(),
+            });
+        }
         self.ensure_initialized()?;
         self.refresh_topology()?;
         let total_started = Instant::now();
@@ -3683,9 +3690,12 @@ impl ComputerBackend for WinNativeBackend {
             ComputerExecutionIntent::Pixel {
                 action,
                 target_window_id,
-                ..
+                target_application,
             } => {
-                if request.strategy == ComputerExecutionStrategy::SemanticOnly {
+                if target_application.is_some() {
+                    final_outcome = ComputerExecutionOutcome::InvalidRequest;
+                    explanation = Some("Windows requires a window target for input".into());
+                } else if request.strategy == ComputerExecutionStrategy::SemanticOnly {
                     final_outcome = ComputerExecutionOutcome::InvalidRequest;
                     explanation =
                         Some("SemanticOnly cannot execute a Pixel execution intent".into());
